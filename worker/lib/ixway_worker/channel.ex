@@ -1,0 +1,268 @@
+defmodule IxwayWorker.Channel do
+  @moduledoc """
+  Experimental one-session dialer and in-memory serving key owner.
+
+  Start this temporary child after local opt-in, separately from the physical
+  work journal. Pin the approved server, issuer, installation, device and
+  durable key fingerprint in local configuration. Only public_key/1 goes to
+  the issuer. Give the same certified leaf to install/2 and to the signed
+  service completing the device enrollment or session proof. The long-lived
+  device signing key stays in secure storage outside this worker.
+
+  The trusted current? callback checks the committed session and ongoing
+  permission to maintain the channel. Losing either permanently retires
+  this child. Replace it with a new key and a new proof on rotation. A
+  successful report grants no execution authority. Every admission still
+  needs a local journal, capacity and workload checks. Never re-send work
+  after a link failure.
+  """
+
+  use GenServer, restart: :temporary
+
+  alias IxwayWorker.Transport
+  alias IxwayWorker.Transport.Wire
+  alias Tether.Authority
+
+  @derive {Inspect, only: []}
+  defstruct [:worker, :pair, :identity]
+  @opaque t :: %__MODULE__{}
+  @type error :: {:error, atom()}
+  @keys ~w(host port server server_sha256 root installation_id device_id public_key_sha256 current?)a
+  @callbacks ~w(admit reconcile serve)a
+  @setup_ms 300_000
+  @tick 500
+
+  @doc "Begin a new, unconnected session with a fresh local TLS key."
+  @spec start_link(options :: keyword()) :: GenServer.on_start()
+  def start_link(options) do
+    if valid?(options),
+      do: GenServer.start_link(__MODULE__, Map.new(options)),
+      else: {:error, :invalid_configuration}
+  end
+
+  @doc "Return only the public P-256 point to the approved certificate issuer."
+  @spec public_key(channel :: pid()) :: {:ok, binary()} | error()
+  def public_key(channel), do: call(channel, :public)
+
+  @doc "Accept one short-lived, operator-certified client leaf for this exact local key."
+  @spec install(channel :: pid(), der :: binary()) :: {:ok, String.t()} | error()
+  def install(channel, der) when is_binary(der) and byte_size(der) in 1..16_384,
+    do: call(channel, {:install, der})
+
+  def install(_, _), do: {:error, :untrusted_leaf}
+
+  @doc "Consume one authenticated enrollment receipt and independently reviewed deployment."
+  @spec connect(channel :: pid(), receipt :: map(), identity :: map(), callbacks :: keyword()) ::
+          :ok | error()
+  def connect(channel, receipt, identity, callbacks),
+    do: call(channel, {:connect, receipt, identity, callbacks})
+
+  @doc "Get an opaque reference to these two current, authenticated connections."
+  @spec link(channel :: pid()) :: {:ok, t()} | error()
+  def link(channel), do: call(channel, :link)
+
+  @doc "Send one fresh, current availability document. Never replay upon reconnect."
+  @spec report(link :: t(), report :: map()) :: :ok | error()
+  def report(%__MODULE__{worker: worker, pair: pair, identity: id}, %{"identity" => id} = report),
+    do: Transport.report(worker, pair, report)
+
+  def report(_, _), do: {:error, :wrong_identity}
+
+  @doc "Retire this key and both connections. Physical custody remains independently held."
+  @spec close(channel :: pid()) :: :ok | error()
+  def close(channel), do: call(channel, :close)
+
+  defp call(channel, request) do
+    GenServer.call(channel, request, 3000)
+  catch
+    :exit, _ -> {:error, :unavailable}
+  end
+
+  defp valid?(opts) do
+    with true <- Keyword.keyword?(opts) and Enum.sort(Keyword.keys(opts)) == Enum.sort(@keys),
+         cfg = Map.new(opts) do
+      not Node.alive?() and Node.get_cookie() == :nocookie and
+        :inet.is_ip_address(cfg.host) and cfg.port in 1..65_535 and
+        is_binary(cfg.server) and byte_size(cfg.server) in 1..128 and
+        is_binary(cfg.root) and byte_size(cfg.root) in 1..16_384 and
+        digest?(cfg.public_key_sha256) and digest?(cfg.server_sha256) and
+        uuid?(cfg.installation_id) and uuid?(cfg.device_id) and is_function(cfg.current?, 1)
+    end
+  end
+
+  defp digest?(id), do: is_binary(id) and Regex.match?(~r/\A[a-f0-9]{64}\z/, id)
+
+  defp uuid?(id),
+    do: is_binary(id) and Regex.match?(~r/\A[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\z/, id)
+
+  @impl true
+  def init(config) do
+    Process.flag(:trap_exit, true)
+    Process.send_after(self(), :check, @tick)
+
+    {:ok,
+     %{
+       config: config,
+       key: Authority.key(),
+       leaf: nil,
+       worker: nil,
+       deadline: mono() + @setup_ms,
+       guard: nil,
+       identity: nil
+     }}
+  end
+
+  @impl true
+  def handle_call(:close, _, state), do: {:stop, :normal, :ok, state}
+
+  def handle_call(:public, _, %{key: %{public: point}} = state),
+    do: {:reply, {:ok, point}, state}
+
+  def handle_call({:install, der}, _, %{key: key, leaf: nil, worker: nil} = state) do
+    if mono() < state.deadline and certified?(der, key.public, state.config.root) do
+      {:reply, {:ok, Authority.fingerprint(der)}, %{state | leaf: der}}
+    else
+      {:reply, {:error, :untrusted_leaf}, state}
+    end
+  end
+
+  def handle_call({:connect, receipt, identity, callbacks}, _, %{worker: nil} = state) do
+    with true <- matching?(state, receipt, identity, callbacks),
+         guard = guard(state.config.current?, receipt),
+         true <- guard.active?.(),
+         {:ok, pid} <- dial(state, receipt, identity, callbacks, guard) do
+      {:reply, :ok,
+       %{
+         state
+         | key: nil,
+           worker: pid,
+           identity: identity,
+           guard: guard,
+           deadline: guard.deadline
+       }}
+    else
+      _ -> {:reply, {:error, :invalid_session}, state}
+    end
+  end
+
+  def handle_call(:link, _, %{worker: worker} = state) when is_pid(worker) do
+    with true <- state.guard.active?.(),
+         {:ok, pair} <- Transport.binding(worker) do
+      {:reply, {:ok, %__MODULE__{worker: worker, pair: pair, identity: state.identity}}, state}
+    else
+      _ -> {:reply, {:error, :unavailable}, state}
+    end
+  end
+
+  def handle_call(_, _, state), do: {:reply, {:error, :invalid_state}, state}
+
+  @impl true
+  def handle_info(:check, state) do
+    if mono() < state.deadline and (is_nil(state.guard) or state.guard.active?.()) do
+      Process.send_after(self(), :check, @tick)
+      {:noreply, state}
+    else
+      {:stop, :normal, state}
+    end
+  end
+
+  def handle_info({:EXIT, worker, _}, %{worker: worker} = state), do: {:stop, :normal, state}
+
+  @impl true
+  def terminate(_, %{worker: nil}), do: :ok
+
+  def terminate(_, state) do
+    state.guard.retire.()
+    GenServer.stop(state.worker, :normal, 2500)
+  catch
+    :exit, _ -> :ok
+  end
+
+  @impl true
+  def format_status(status), do: Map.new(status, fn {key, _} -> {key, :redacted} end)
+
+  defp matching?(%{config: cfg, leaf: leaf} = state, receipt, identity, callbacks) do
+    mono() < state.deadline and is_binary(leaf) and Wire.current?(identity, receipt) and
+      receipt["fence"]["installation_id"] == cfg.installation_id and
+      receipt["fence"]["device_id"] == cfg.device_id and
+      receipt["public_key_sha256"] == cfg.public_key_sha256 and
+      receipt["channel_sha256"] == Authority.fingerprint(leaf) and
+      identity["resource_id"] == "mac-" <> cfg.device_id and
+      (receipt["expires_at_ms"] - now()) in 1..900_000 and
+      Keyword.keyword?(callbacks) and Enum.sort(Keyword.keys(callbacks)) == @callbacks and
+      is_function(callbacks[:admit], 1) and is_function(callbacks[:serve], 2) and
+      is_function(callbacks[:reconcile], 2)
+  end
+
+  defp dial(state, receipt, identity, callbacks, guard) do
+    cfg = state.config
+    tls = Authority.identity(state.leaf, state.key.key, cfg.root)
+    admit = callbacks[:admit]
+
+    Transport.start_link(
+      host: cfg.host,
+      port: cfg.port,
+      server: cfg.server,
+      server_sha256: cfg.server_sha256,
+      identity: fn -> tls end,
+      receipt: receipt,
+      bound_only: true,
+      active?: guard.active?,
+      admit: fn assignment ->
+        if assignment["identity"] === identity and guard.active?.(),
+          do: admit.(assignment),
+          else: {:error, :withdrawn}
+      end,
+      serve: callbacks[:serve],
+      reconcile: callbacks[:reconcile]
+    )
+  end
+
+  defp guard(current?, receipt) do
+    owner = self()
+    flag = :atomics.new(1, [])
+    start = now()
+    deadline = mono() + (receipt["expires_at_ms"] - start)
+    retire = fn -> :atomics.put(flag, 1, 1) end
+
+    active? = fn ->
+      if Process.alive?(owner) and :atomics.get(flag, 1) == 0 and now() >= start and
+           mono() < deadline and
+           authorized?(current?, receipt) and now() < receipt["expires_at_ms"] do
+        :atomics.get(flag, 1) == 0
+      else
+        retire.()
+        false
+      end
+    end
+
+    %{deadline: deadline, active?: active?, retire: retire}
+  end
+
+  defp authorized?(current?, receipt) do
+    current?.(receipt) == true
+  rescue
+    _ -> false
+  catch
+    _, _ -> false
+  end
+
+  defp certified?(der, point, root) do
+    with true <- Authority.for?(der, :client) and not Authority.for?(der, :server),
+         %DateTime{} = expiry <- Authority.expires(der),
+         true <- (DateTime.to_unix(expiry, :millisecond) - now()) in 1..86_400_000,
+         {:ok, {{_, {:ECPoint, ^point}, _}, _}} <-
+           :public_key.pkix_path_validation(root, [der], []) do
+      true
+    else
+      _ -> false
+    end
+  rescue
+    _ -> false
+  catch
+    _, _ -> false
+  end
+
+  defp now, do: System.system_time(:millisecond)
+  defp mono, do: System.monotonic_time(:millisecond)
+end

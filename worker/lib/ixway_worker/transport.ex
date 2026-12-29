@@ -57,6 +57,29 @@ defmodule IxwayWorker.Transport do
     end
   end
 
+  @doc false
+  @spec binding(worker :: pid()) :: {:ok, {binary(), binary()}} | :error
+  def binding(worker) do
+    case local(worker, :pair) do
+      {:ok, _peer, pair, _receipt} -> {:ok, pair}
+      _ -> :error
+    end
+  end
+
+  @doc false
+  @spec report(worker :: pid(), pair :: {binary(), binary()}, report :: map()) :: :ok | failure()
+  def report(worker, pair, report) do
+    with :ok <- Wire.validate(:availability, report),
+         {:ok, peer, ^pair, receipt} <- local(worker, :pair),
+         true <- Wire.current?(report["identity"], receipt),
+         {:ok, "recorded"} <- Tether.call(peer, {"availability", pair, report}, 3000),
+         {:ok, ^peer, ^pair, ^receipt} <- local(worker, :pair) do
+      :ok
+    else
+      _ -> {:error, :uncertain}
+    end
+  end
+
   @doc "Read at most 16 KiB of the current request. Consume through EOF before responding."
   @spec read(exchange :: Exchange.t()) :: {:ok, binary()} | :eof | failure()
   def read(exchange), do: Exchange.call(exchange, :read)
@@ -92,6 +115,7 @@ defmodule IxwayWorker.Transport do
         min(config.receipt["expires_at_ms"], DateTime.to_unix(expiry, :millisecond)) - now()
 
       Process.send_after(self(), :check, min(1000, max(0, max_ms)))
+      config = Map.put(config, :bound_only, Keyword.get(opts, :bound_only, false))
       links = Map.new(@roles, &connect(config, &1, identity))
       {:ok, %{config: config, links: links, deadline: mono() + max_ms}}
     else
@@ -143,7 +167,7 @@ defmodule IxwayWorker.Transport do
         backoff_ms: {250, 10_000}
       )
 
-    {role, %{peer: peer, ref: Tether.watch(peer), generation: nil}}
+    {role, %{peer: peer, ref: Tether.watch(peer), generation: nil, token: nil}}
   end
 
   defp authenticate(cfg, %{"installation_id" => id, "offer" => offer} = hello, %{
@@ -166,8 +190,12 @@ defmodule IxwayWorker.Transport do
         {:stop, :normal, state}
 
       {role, link} ->
-        generation = if status == :up and active?(state), do: register(link.peer)
-        {:noreply, put_in(state.links[role].generation, generation)}
+        updated =
+          if status == :up and active?(state),
+            do: register(link, state.config.bound_only),
+            else: %{link | generation: nil, token: nil}
+
+        {:noreply, put_in(state.links[role], updated)}
 
       _ ->
         {:noreply, state}
@@ -185,17 +213,22 @@ defmodule IxwayWorker.Transport do
     end
   end
 
-  defp register(peer) do
+  defp register(%{peer: peer} = link, bound_only) do
     with generation when is_integer(generation) <- generation(peer),
-         {:ok, "ready"} <- Tether.call(peer, "bind", 2500),
+         {:ok, reply} <- Tether.call(peer, "bind", 2500),
+         {:ok, token} <- token(reply, bound_only),
          ^generation <- generation(peer) do
-      generation
+      %{link | generation: generation, token: token}
     else
       _ ->
         Tether.kick(peer)
-        nil
+        %{link | generation: nil, token: nil}
     end
   end
+
+  defp token({"ready", token}, _) when byte_size(token) == 16, do: {:ok, token}
+  defp token("ready", false), do: {:ok, nil}
+  defp token(_, _), do: :error
 
   defp generation(peer) do
     case Tether.info(peer) do
@@ -210,6 +243,19 @@ defmodule IxwayWorker.Transport do
   @impl true
   def handle_call(:ready, _, state) do
     {:reply, active?(state) and Enum.all?(@roles, &current?(state.links[&1])), state}
+  end
+
+  def handle_call(:pair, _, state) do
+    first = state.links["control"]
+    second = state.links["data"]
+
+    reply =
+      if active?(state) and current?(first) and current?(second) and
+           is_binary(first.token) and is_binary(second.token),
+         do: {:ok, first.peer, {first.token, second.token}, state.config.receipt},
+         else: :error
+
+    {:reply, reply, state}
   end
 
   def handle_call(:admission, _, state) do
