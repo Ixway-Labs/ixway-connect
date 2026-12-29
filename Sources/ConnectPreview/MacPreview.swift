@@ -26,6 +26,14 @@ struct MacReading: Sendable {
     return seconds >= 600
   }
 
+  static func normalPressure(_ level: Int32) -> Bool? {
+    switch level {
+    case 1: return true
+    case 2, 4: return false
+    default: return nil
+    }
+  }
+
   static func freeBytes(pages: UInt32, pageSize: UInt) -> Int64? {
     guard pageSize > 0, pageSize.nonzeroBitCount == 1 else { return nil }
     let (bytes, overflow) = UInt64(pages).multipliedReportingOverflow(by: UInt64(pageSize))
@@ -116,7 +124,8 @@ public final class MacPreview {
       cores: Int64(process.processorCount),
       gpu: metal.flatMap { Int64(exactly: $0.recommendedMaxWorkingSetSize) },
       onAC: Self.power(), idle: wakeState.canCountIdle(at: sampled) ? Self.idle() : false,
-      pressureNormal: pressureNormal, thermalNominal: Self.thermal(process.thermalState),
+      pressureNormal: pressureNormal == false ? false : Self.pressure(),
+      thermalNominal: Self.thermal(process.thermalState),
       awake: wakeState.awake
     )
     return try OfflinePreview(
@@ -150,6 +159,17 @@ public final class MacPreview {
     }
     guard result == KERN_SUCCESS, count >= 1 else { return nil }
     return MacReading.freeBytes(pages: stats.free_count, pageSize: size)
+  }
+
+  // Read the current level on every check. A dispatch source only reports
+  // changes. No notification at startup or after wake is not a baseline.
+  private static func pressure() -> Bool? {
+    var level: Int32 = 0
+    var size = MemoryLayout<Int32>.size
+    guard sysctlbyname("kern.memorystatus_vm_pressure_level", &level, &size, nil, 0) == 0,
+      size == MemoryLayout<Int32>.size
+    else { return nil }
+    return MacReading.normalPressure(level)
   }
 
   private static func power() -> Bool? {

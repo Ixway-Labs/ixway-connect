@@ -10,10 +10,14 @@ let package = Package(
     .executable(name: "ixway-connect-service", targets: ["ConnectService"]),
   ],
   targets: [
+    .target(name: "ConnectWire"),
+    .target(name: "ConnectReport", dependencies: ["ConnectPreview", "ConnectWire"]),
+    .testTarget(
+      name: "ConnectReportTests", dependencies: ["ConnectReport", "ConnectPreview", "ConnectWire"]),
     .target(name: "ConnectPreview"),
     .testTarget(name: "ConnectPreviewTests", dependencies: ["ConnectPreview"]),
     .target(name: "ConnectServiceCore"),
-    .target(name: "ConnectProxy", dependencies: ["ConnectServiceCore"]),
+    .target(name: "ConnectProxy", dependencies: ["ConnectServiceCore", "ConnectWire"]),
     .testTarget(name: "ConnectProxyTests", dependencies: ["ConnectProxy", "ConnectServiceCore"]),
     .executableTarget(name: "ConnectService", dependencies: ["ConnectServiceCore"]),
     .testTarget(name: "ConnectServiceCoreTests", dependencies: ["ConnectServiceCore"]),

@@ -104,6 +104,8 @@ public struct OwnerPolicy: Equatable, Sendable {
 public struct PolicyPreview: Encodable, Sendable {
   public let policy: OwnerPolicy
 
+  public init(policy: OwnerPolicy) { self.policy = policy }
+
   private enum Key: String, CodingKey {
     case schema = "schema_version"
     case resources, availability, mode, windows

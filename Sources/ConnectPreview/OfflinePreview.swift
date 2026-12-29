@@ -67,6 +67,8 @@ public struct InventoryPreview: Encodable, Sendable {
   public let resources: [InventoryResource]
   let sampled: ContinuousClock.Instant
 
+  public func taken(after instant: ContinuousClock.Instant) -> Bool { sampled >= instant }
+
   public func isFresh(at date: Date = Date(), clock: ContinuousClock.Instant = .now) -> Bool {
     SampleLifetime(wallMS: observedAtMS, clock: sampled)
       .fresh(at: date, now: clock, validForMS: validForMS)
