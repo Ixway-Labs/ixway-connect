@@ -1,0 +1,50 @@
+name: Experimental source checks
+on:
+  push:
+    branches: [main, experimental]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: source-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  access:
+    name: Mac app and access service
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - run: swift --version
+      - run: Packaging/test-swift.sh
+      - name: Stage unsigned access component
+        run: |
+          Packaging/stage.sh access "$RUNNER_TEMP/access"
+          Packaging/test-stage.sh "$RUNNER_TEMP/access"
+  worker:
+    name: Optional worker
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      MIX_ENV: test
+    defaults:
+      run:
+        working-directory: worker
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1
+        with:
+          otp-version: "29.2.1"
+          elixir-version: "1.20.5"
+      - run: mix deps.get --check-locked
+      - run: mix format --check-formatted mix.exs 'lib/**/*.{ex,exs}' 'test/**/*.{ex,exs}' ../Packaging/worker_test.exs
+      - run: mix compile --warnings-as-errors
+      - run: mix test --warnings-as-errors test ../Packaging/worker_test.exs
