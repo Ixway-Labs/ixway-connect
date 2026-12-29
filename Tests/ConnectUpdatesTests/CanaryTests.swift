@@ -66,15 +66,15 @@ private final class Local {
     base: String = origin, signer: String = team
   ) throws -> Release {
     let data = payload ?? Data(version.utf8)
-    let access = component == .access
+    let usesWorker = component == .worker
     return try Release(
       format: 1, component: component, origin: base, team: signer,
       sequence: sequence, issued: 90, expires: 150, version: BuildVersion(version),
       minimum: BuildVersion(floor),
       rollbackFrom: from, connectCommit: String(repeating: "a", count: 40),
       gatewayCommit: String(repeating: "b", count: 40),
-      protocolMin: proto ?? (access ? 1 : 2), protocolMax: proto ?? (access ? 1 : 2),
-      tetherWire: wire ?? (access ? 0 : 6), journal: journal, sha256: digest(data),
+      protocolMin: proto ?? (usesWorker ? 2 : 1), protocolMax: proto ?? (usesWorker ? 2 : 1),
+      tetherWire: wire ?? (usesWorker ? 6 : 0), journal: journal, sha256: digest(data),
       bytes: data.count)
   }
 
@@ -100,7 +100,13 @@ private final class Local {
     try canary.provision(first, installed: current, approvedDigest: current.digest, drain: quiet())
     #expect(throws: UpdateError.halted) { try self.canary.requireCurrent(current) }
     try canary.finish(first.manifest, installed: current, drain: quiet()) {
-      (component == .access ? serviceCheck : fullCheck, quiet())
+      let probe: Probe =
+        switch component {
+        case .access: serviceCheck
+        case .device: .device(enrollment: true, approvedWorker: true, admissionClosed: true)
+        case .worker: fullCheck
+        }
+      return (probe, quiet())
     }
     try canary.requireCurrent(current)
     try first.discard()
@@ -113,7 +119,7 @@ extension Installed {
     try self.init(
       component: release.component, version: release.version, digest: release.sha256,
       sequence: release.sequence, minimum: release.minimum,
-      negotiatedProtocol: release.component == .access ? 1 : 2, journal: 1)
+      negotiatedProtocol: release.component == .worker ? 2 : 1, journal: 1)
   }
 }
 
@@ -426,4 +432,71 @@ extension Installed {
   }
   let bumped = try t.verify(t.descriptor("1.0.0", 2))
   #expect(throws: UpdateError.replay) { _ = try bumped.assess(current: Installed(r), now: 100) }
+}
+
+@Test func deviceCustodyAndProbeAreSeparate() throws {
+  let t = try Local()
+  let access = try t.install(.access)
+  let device = try t.install(.device)
+  let worker = try t.install(.worker)
+  for value in [access, device, worker] {
+    try t.canary.requireCurrent(value)
+  }
+  #expect(device.negotiatedProtocol == 1 && device.tetherWire == 0)
+  for probe: Probe in [
+    serviceCheck, fullCheck, .failed,
+    .device(enrollment: false, approvedWorker: true, admissionClosed: true),
+    .device(enrollment: true, approvedWorker: false, admissionClosed: true),
+    .device(enrollment: true, approvedWorker: true, admissionClosed: false),
+  ] {
+    #expect(throws: UpdateError.halted) { try probe.require(.device) }
+  }
+  let preview = Probe.device(enrollment: true, approvedWorker: true, admissionClosed: true)
+  #expect(throws: UpdateError.halted) { try preview.require(.worker) }
+  #expect(throws: UpdateError.halted) { try preview.require(.access) }
+  let next = try t.verify(t.descriptor("1.1.0", 8, component: .device))
+  #expect(throws: UpdateError.incompatible) { _ = try next.assess(current: access, now: 100) }
+  #expect(throws: UpdateError.incompatible) { _ = try next.assess(current: worker, now: 100) }
+}
+
+@Test func devicePackageAllowsOnlyTheExpectedApplication() throws {
+  let t = try Local()
+  let release = try t.descriptor(component: .device)
+  let xml = """
+    <pkg-info identifier="ai.ixway.connect.device" version="1.0.0" postinstall-action="none" relocatable="false" install-location="/Applications">
+    <bundle id="ai.ixway.connect.device" path="./Ixway Connect Device.app" CFBundleVersion="1.0.0" CFBundleShortVersionString="1.0.0"/>
+    </pkg-info>
+    """
+  let base = "./Ixway Connect Device.app"
+  let contents = base + "/Contents"
+  let files = [
+    ".", base, "./._Ixway Connect Device.app", contents, contents + "/Info.plist",
+    contents + "/MacOS", contents + "/Resources", contents + "/Resources/VERSION",
+    contents + "/Resources/LICENSE", contents + "/MacOS/ixway-connect-device",
+    contents + "/MacOS/._ixway-connect-device",
+  ]
+  let claims = [
+    contents + "/_CodeSignature", contents + "/_CodeSignature/CodeResources",
+    contents + "/embedded.provisionprofile",
+  ]
+  func check(_ names: [String], metadata: String) throws {
+    try InstallerPolicy.validate(
+      metadata: Data(metadata.utf8), bom: names.joined(separator: "\n"), release: release)
+  }
+  try check(files, metadata: xml)
+  try check(files + claims, metadata: xml)
+  for extra in [
+    claims[0], contents + "/._unrelated", contents + "/Library/LaunchAgents/agent.plist",
+    contents + "/Helpers/ixway-worker", contents + "/MacOS/ixway-connect",
+  ] {
+    #expect(throws: UpdateError.invalidManifest) { try check(files + [extra], metadata: xml) }
+  }
+  for (from, to) in [
+    ("Device", "Service"), ("device", "access"), ("1.0.0", "1.0.1"),
+    ("/Applications", "/Library"),
+  ] {
+    #expect(throws: UpdateError.invalidManifest) {
+      try check(files, metadata: xml.replacingOccurrences(of: from, with: to))
+    }
+  }
 }

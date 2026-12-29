@@ -3,6 +3,11 @@ import Darwin
 import Foundation
 import Security
 
+package enum WorkerPipeError: Error, Equatable, Sendable {
+  case untrusted, unavailable, invalidRequest, overloaded, closed
+  case cancelled, timedOut, invalidResponse, disconnected
+}
+
 /// These constants come from independently reviewed software distribution.
 /// The signing team, payload pin and version are compiled into the device
 /// application. No operation on the worker pipe can supply or change them.

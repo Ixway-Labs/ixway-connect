@@ -46,11 +46,17 @@ enum InstallerPolicy {
   }
 
   static func validate(metadata: Data, bom: String, release: Release) throws {
-    let base =
-      release.component == .access
-      ? "/Applications" : "/Library/Application Support/Ixway Connect/Workers"
     let version = release.version.description
-    let name = release.component == .access ? "Ixway Connect.app" : version
+    let base: String
+    let name: String
+    switch release.component {
+    case .access:
+      (base, name) = ("/Applications", "Ixway Connect.app")
+    case .device:
+      (base, name) = ("/Applications", "Ixway Connect Device.app")
+    case .worker:
+      (base, name) = ("/Library/Application Support/Ixway Connect/Workers", version)
+    }
     let identifier = "ai.ixway.connect." + release.component.rawValue
 
     guard let text = String(data: metadata, encoding: .utf8), !text.contains("<!"),
@@ -94,12 +100,44 @@ enum InstallerPolicy {
           })
         else { throw UpdateError.invalidManifest }
       }
+    case .device:
+      try validateDevice(files, prefix: prefix)
+      guard bundles.count == 1, let bundle = bundles.first,
+        bundle.attribute(forName: "id")?.stringValue == identifier,
+        bundle.attribute(forName: "path")?.stringValue == prefix,
+        bundle.attribute(forName: "CFBundleVersion")?.stringValue == version,
+        bundle.attribute(forName: "CFBundleShortVersionString")?.stringValue == version
+      else { throw UpdateError.invalidManifest }
     case .worker:
       guard bundles.isEmpty, files.contains(prefix + "/bin/ixway-worker"),
         files.contains(prefix + "/bin/ixway-connect-attachment"),
         files.contains(prefix + "/releases/" + version + "/start.boot")
       else { throw UpdateError.invalidManifest }
     }
+  }
+
+  private static func validateDevice(_ files: Set<String>, prefix: String) throws {
+    let contents = prefix + "/Contents"
+    let expected: Set<String> = [
+      ".", prefix, contents, contents + "/Info.plist", contents + "/MacOS",
+      contents + "/MacOS/ixway-connect-device", contents + "/Resources",
+      contents + "/Resources/VERSION", contents + "/Resources/LICENSE",
+    ]
+    let signature: Set<String> = [
+      contents + "/_CodeSignature", contents + "/_CodeSignature/CodeResources",
+      contents + "/embedded.provisionprofile",
+    ]
+    // pkgbuild can record an AppleDouble entry for each existing payload item.
+    let payload = files.filter { file in
+      !(file as NSString).lastPathComponent.hasPrefix("._")
+    }
+    guard payload == expected || payload == expected.union(signature),
+      files.subtracting(payload).allSatisfy({ file in
+        let name = (file as NSString).lastPathComponent
+        let base = String(file.dropLast(name.count)) + String(name.dropFirst(2))
+        return payload.contains(base)
+      })
+    else { throw UpdateError.invalidManifest }
   }
 
   private static func run(_ command: String, _ arguments: [String]) throws -> String {

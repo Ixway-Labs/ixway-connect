@@ -5,11 +5,11 @@ set -euo pipefail
 umask 077
 export LC_ALL=C
 usage() {
-  echo 'Usage: distribution.sh rehearse|sign access OUT | rehearse|sign worker OUT OTP_ROOT' >&2
+  echo 'Usage: distribution.sh rehearse|sign access|device OUT | rehearse|sign worker OUT OTP_ROOT' >&2
   exit 64
 }
 [[ $(uname -sm) == "Darwin arm64" && $EUID != 0 ]] || exit 77
-[[ $# -eq 3 && "$2" == access || $# -eq 4 && "$2" == worker ]] || usage
+[[ $# -eq 3 && ( "$2" == access || "$2" == device ) || $# -eq 4 && "$2" == worker ]] || usage
 [[ "$1" == rehearse || "$1" == sign ]] || usage
 mode="$1"
 component="$2"
@@ -64,6 +64,8 @@ if [[ "$mode" == sign ]]; then
   if [[ "$component" == access ]]; then
     : "${SERVICE_PROFILE:?Missing service provisioning profile}"
     : "${APP_PROFILE:?Missing app provisioning profile}"
+  elif [[ "$component" == device ]]; then
+    : "${DEVICE_PROFILE:?Missing device provisioning profile}"
   fi
 fi
 
@@ -87,9 +89,25 @@ package_access() {
     codesign --verify --deep --strict "$app"
   fi
 
+  package_application "Ixway Connect.app"
+}
+
+package_device() {
+  local app="$work/content/Ixway Connect Device.app"
+  Packaging/stage.sh device "$app"
+  Packaging/test-device.sh "$app"
+  normalize_modes "$app"
+  if [[ "$mode" == sign ]]; then
+    sign_bundle "$app" ai.ixway.connect.device Device "$DEVICE_PROFILE"
+    codesign --verify --deep --strict "$app"
+  fi
+  package_application "Ixway Connect Device.app"
+}
+
+package_application() {
   local components="$work/components.plist"
   pkgbuild --analyze --root "$work/content" "$components"
-  [[ $(plutil -extract 0.RootRelativeBundlePath raw "$components") == "Ixway Connect.app" ]] || exit 65
+  [[ $(plutil -extract 0.RootRelativeBundlePath raw "$components") == "$1" ]] || exit 65
   plutil -replace 0.BundleIsRelocatable -bool false "$components"
   plutil -replace 0.BundleHasStrictIdentifier -bool true "$components"
   plutil -replace 0.BundleIsVersionChecked -bool true "$components"
@@ -109,6 +127,11 @@ package_worker() {
       fi
     done < <(find "$worker" -type f -print0)
   fi
+  # Measure the final signed tree, including helpers and configuration.
+  # Both staged and expanded copies must match the installed verifier.
+  swiftc -package-name IxwayConnect -parse-as-library -warnings-as-errors \
+    Sources/ConnectWorkerPipe/WorkerTree.swift Packaging/WorkerPin.swift -o "$work/pin"
+  tree_pin=$("$work/pin" "$worker" "$version")
   build_component "/Library/Application Support/Ixway Connect/Workers"
 }
 
@@ -128,6 +151,12 @@ build_component() {
   pkgutil --expand-full "$package" "$work/check"
   diff -qr "$work/content" "$work/check/Payload"
   [[ ! -e "$work/check/Scripts" ]] || exit 65
+  if [[ "$component" == worker ]]; then
+    local expanded
+    expanded=$("$work/pin" "$work/check/Payload/$version" "$version")
+    [[ "$expanded" == "$tree_pin" ]] || exit 65
+    printf 'Worker payload SHA-256 (%s) %s\n' "$mode" "$tree_pin"
+  fi
   ln "$package" "$out"
   shasum -a 256 "$out"
 }

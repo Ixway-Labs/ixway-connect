@@ -7,7 +7,12 @@ public enum UpdateError: Error, Sendable, Equatable {
   case transport, corrupt, storage, incomplete, stale, notDrained, halted, incompatibleCustody
 }
 
-public enum Component: String, Codable, Sendable { case access, worker }
+public enum Component: String, Codable, Sendable {
+  case access, device, worker
+
+  var negotiatedProtocol: Int { self == .worker ? 2 : 1 }
+  var tetherWire: Int { self == .worker ? 6 : 0 }
+}
 
 /// Reject ambiguous numbers and prereleases during downgrade checks.
 public struct BuildVersion: Comparable, Codable, Sendable, CustomStringConvertible {
@@ -210,8 +215,7 @@ public struct Installed: Equatable, Sendable {
     minimum: BuildVersion, negotiatedProtocol: Int, journal: Int
   ) throws {
     guard hex(digest, 64), minimum <= version, sequence <= 9_007_199_254_740_991,
-      component == .access && negotiatedProtocol == 1
-        || component == .worker && negotiatedProtocol == 2,
+      negotiatedProtocol == component.negotiatedProtocol,
       journal == 1
     else { throw UpdateError.incompatible }
     self.component = component
@@ -220,7 +224,7 @@ public struct Installed: Equatable, Sendable {
     self.sequence = sequence
     self.floor = minimum
     self.negotiatedProtocol = negotiatedProtocol
-    self.tetherWire = component == .access ? 0 : 6
+    self.tetherWire = component.tetherWire
     self.journal = journal
   }
 }

@@ -105,6 +105,19 @@ and unregister the per-user agent. Closing the UI alone must not revoke
 the user's access. The real signed lifecycle remains unqualified. See the
 [package rehearsal and canary procedure](Packaging/Distribution.md).
 
+### Optional device app
+
+[Ixway Connect Device](Packaging/Device.md) has a separate bundle, user
+decision and hardware-backed enrollment key. The standalone source build
+offers an offline preview. An approved release needs a reviewed gateway,
+an independent issuer and the exact signed worker payload. Packaging the
+application alone cannot enable serving.
+
+```sh
+Packaging/stage.sh device dist/device
+Packaging/test-device.sh dist/device dist/access
+```
+
 ### Optional inference worker
 
 Build this component only for an explicit opt-in experiment. The development
@@ -118,7 +131,7 @@ The runtime builder verifies pinned SHA-256 digests and builds a private
 interpreter with static libcrypto, without JIT or a system installation.
 
 ```sh
-(cd worker && mix deps.get --check-locked && mix test --warnings-as-errors ../Packaging/worker_test.exs)
+(cd worker && mix deps.get --check-locked && mix test --warnings-as-errors test ../Packaging/worker_test.exs)
 otp=$(Packaging/build-runtime.sh "$ARCHIVES")
 Packaging/stage.sh worker dist/worker "$otp"
 Packaging/test-stage.sh dist/access dist/worker
@@ -130,7 +143,10 @@ printed by the builder until review is complete, then remove just that
 temporary directory. Never distribute raw Mix output. It includes development
 commands and release files excluded from the staged payload.
 
-The staged launcher accepts only `--check` and `--run`. It clears the inherited
+The launcher accepts `--check`, `--run` and the device application's
+[private commissioning pipe](worker/README.md#device-commissioning)
+(`--control`). Check the latter with Python 3 during package testing.
+The launcher clears the inherited
 environment and uses a separate home under the user's Application Support
 directory. The worker starts with Erlang distribution disabled, no listening
 endpoint, no device identity and no permission to accept a turn. Its local

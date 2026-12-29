@@ -30,6 +30,10 @@ jobs:
         run: |
           Packaging/stage.sh access "$RUNNER_TEMP/access"
           Packaging/test-stage.sh "$RUNNER_TEMP/access"
+      - name: Verify separate device preview
+        run: |
+          Packaging/stage.sh device "$RUNNER_TEMP/device"
+          Packaging/test-device.sh "$RUNNER_TEMP/device" "$RUNNER_TEMP/access"
   worker:
     name: Optional worker
     runs-on: ubuntu-24.04

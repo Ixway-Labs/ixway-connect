@@ -42,8 +42,8 @@ extension ReleaseTrust {
       release.journal == 1,
       release.protocolMin >= 1, release.protocolMin <= release.protocolMax,
       release.protocolMax <= 65535,
-      (release.protocolMin...release.protocolMax).contains(release.component == .worker ? 2 : 1),
-      release.tetherWire == (release.component == .worker ? 6 : 0),
+      (release.protocolMin...release.protocolMax).contains(release.component.negotiatedProtocol),
+      release.tetherWire == release.component.tetherWire,
       release.rollbackFrom.isEmpty
         || (hex(release.rollbackFrom, 64) && release.rollbackFrom != checksum)
     else { throw UpdateError.invalidManifest }

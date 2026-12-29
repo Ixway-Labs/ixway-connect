@@ -7,11 +7,6 @@ package enum WorkerOperation: String, Sendable, CaseIterable {
   case doctor, status, bind, sample, resume, pause, drain, stop
 }
 
-package enum WorkerPipeError: Error, Equatable, Sendable {
-  case untrusted, unavailable, invalidRequest, overloaded, closed
-  case cancelled, timedOut, invalidResponse, disconnected
-}
-
 package struct WorkerReply: Sendable, CustomStringConvertible, CustomDebugStringConvertible {
   package let ok: Bool
   package let body: Data

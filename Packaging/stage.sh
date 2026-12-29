@@ -4,11 +4,11 @@ set -euo pipefail
 umask 077
 
 usage() {
-  echo "Usage: Packaging/stage.sh access OUT | worker OUT OTP_ROOT" >&2
+  echo "Usage: Packaging/stage.sh access OUT | device OUT | worker OUT OTP_ROOT" >&2
   exit 64
 }
 [[ $(uname -sm) == "Darwin arm64" && $EUID != 0 ]] || usage
-[[ $# == 2 && "$1" == access || $# == 3 && "$1" == worker ]] || usage
+[[ $# == 2 && ( "$1" == access || "$1" == device ) || $# == 3 && "$1" == worker ]] || usage
 output="$2"
 [[ ! -e "$output" && ! -L "$output" ]] || { echo "Output already exists" >&2; exit 73; }
 parent=$(cd "$(dirname "$output")" && pwd -P)
@@ -19,6 +19,21 @@ payload="$scratch/payload"
 mkdir "$payload"
 if [[ "$1" == worker ]]; then otp=$(cd "$3" && pwd -P); fi
 cd "$(dirname "$0")/.."
+
+stage_device() {
+  source Packaging/swift-env.sh
+  swift_environment "$scratch"
+  local contents="$payload/Contents" version
+  version=$(cat VERSION)
+  [[ "$version" =~ ^[0-9]+[.][0-9]+[.][0-9]+$ ]] || exit 65
+  mkdir -p "$contents/MacOS" "$contents/Resources"
+  plutil -lint Packaging/Device.entitlements Packaging/Device-Info.plist
+  cp Packaging/Device-Info.plist "$contents/Info.plist"
+  plutil -replace CFBundleShortVersionString -string "$version" "$contents/Info.plist"
+  plutil -replace CFBundleVersion -string "$version" "$contents/Info.plist"
+  cp VERSION LICENSE "$contents/Resources/"
+  link_swift ixway-connect-device ConnectDevice "$contents/MacOS/ixway-connect-device"
+}
 
 stage_access() {
   source Packaging/swift-env.sh

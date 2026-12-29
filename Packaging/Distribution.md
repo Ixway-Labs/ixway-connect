@@ -7,8 +7,8 @@
 
 ## Components
 
-Each Apple Silicon package targets macOS 14 or later. Build the app and
-optional worker as separate packages from one reviewed revision, using the
+Each Apple Silicon package targets macOS 14 or later. Build personal access,
+the device app and the worker as separate packages from reviewed revisions, using the
 [documented toolchain and notices](../README.md#development). Preserve the
 matching gateway revision, tests, exact source and dependency inventory with
 the artifacts. Keep corresponding source available under the repository
@@ -17,6 +17,7 @@ license. The extra runtime and model have their own consent and license checks.
 | Component | Package identifier | Destination | Required protocol |
 | --- | --- | --- | --- |
 | Personal access | `ai.ixway.connect.access` | `/Applications/Ixway Connect.app` | Access 1 |
+| Optional device app | `ai.ixway.connect.device` | `/Applications/Ixway Connect Device.app` | Control 1 |
 | Optional worker | `ai.ixway.connect.worker` | `/Library/Application Support/Ixway Connect/Workers/<version>` | Worker 2 and Tether wire 6 |
 
 The per-user service is nested at `Contents/Helpers/Ixway Connect Service.app`.
@@ -26,7 +27,7 @@ See [Apple's bundle guidance](https://developer.apple.com/documentation/xcode/si
 The outer app requests login item approval. No installer script starts a
 process, creates an account, grants access or enables hardware sharing.
 There is no background worker login item. Keep credentials, personal
-settings, holds, revocation records and generation checkpoints outside both
+settings, holds, revocation records and generation checkpoints outside all
 package trees. Refuse a modified destination or an unexpected occupant.
 
 ## Local package rehearsal
@@ -36,6 +37,7 @@ Supply an empty, private output directory and the minimal bundled OTP build.
 
 ```sh
 Packaging/distribution.sh rehearse access "$OUT/access.pkg"
+Packaging/distribution.sh rehearse device "$OUT/device.pkg"
 Packaging/distribution.sh rehearse worker "$OUT/worker.pkg" "$OTP_ROOT"
 ```
 
@@ -43,6 +45,14 @@ The builder audits linked binaries, builds a script-free package, expands
 it and compares every payload file. Inspect the installation location,
 permissions and bill of materials separately. Delete rehearsal outputs only
 from their private staging directory after inspection.
+
+Rehearsal uses Python 3 for the optional worker pipe tests. Verify
+`Packaging/test-device.sh DEVICE ACCESS` and
+`Packaging/test-stage.sh ACCESS WORKER` on the expanded development packages.
+The worker output includes a SHA-256 of the normalized payload tree. It
+covers the executable, native libraries, BEAM files, boot configuration and
+relative names and modes. The signed package digest is a different value.
+Never promote an unsigned tree digest.
 
 ## Release owner
 
@@ -52,7 +62,9 @@ from their private staging directory after inspection.
    `APP_IDENTITY` (Developer ID Application) and `INSTALLER_IDENTITY`
    (Developer ID Installer). Access also needs the two approved absolute
    provisioning profile paths in `APP_PROFILE` and `SERVICE_PROFILE`.
-   Review entitlements and identifiers before use. No device, workload,
+   The device app needs its own `DEVICE_PROFILE` and the single Keychain
+   group `TEAM_ID.ai.ixway.connect.device`. Keep it out of the access app
+   and service. Review entitlements and identifiers before use. No device, workload,
    transport or gateway authority may sign software.
 2. With explicit permission for signing and timestamping, use the same
    commands with `sign` and fresh destinations. Signing runs inside out,
@@ -64,6 +76,21 @@ from their private staging directory after inspection.
    staple and validate the ticket, and assess the installer with Gatekeeper.
    Keep the notarization record private. Freeze the final bytes after stapling.
    Recheck on a clean Mac with no developer runtime, both online and offline.
+
+### Pairing device and worker builds
+
+The offline preview contains no approved serving site. For an integrated
+release, freeze a reviewed worker revision first. After signing the worker
+and validating its source, contents and chain, independently confirm its
+payload digest on a trusted release host. Review the exact version, team
+and signed tree digest together with the site and issuer pins in the
+device app's code. This pinning step changes the device source revision.
+Keep both commits and the gateway commit with the corresponding package
+receipts. Require a fresh paired qualification of those exact builds.
+The worker tree must be root-owned with no unknown contents or additional
+writers after installation. A worker update requires a matching device
+approval. Stop sharing throughout the transition, preserve both old
+receipts and leave the worker disabled if any digest differs.
 
 ## Prepare independent signatures
 
@@ -79,13 +106,13 @@ Supply the following JSON fields in the metadata file.
 
 | Field | Meaning |
 | --- | --- |
-| `format`, `component` | Integer 1 and either `access` or `worker` |
+| `format`, `component` | Integer 1 and component `access`, `device` or `worker` |
 | `origin`, `team` | Exact approved release origin and Apple team identifier |
 | `sequence`, `issued`, `expires` | Increasing positive sequence per component, Unix seconds, validity up to seven days |
 | `version`, `minimum` | Three decimal components, no leading zeroes or suffixes, monotone floor |
 | `rollbackFrom` | Empty for upgrade, exact installed SHA-256 for approved downgrade |
 | `connectCommit`, `gatewayCommit` | Lowercase exact commits from the paired qualification |
-| `protocolMin`, `protocolMax`, `tetherWire`, `journal` | Inclusive negotiated range, wire 0 for access or 6 for worker, journal format 1 |
+| `protocolMin`, `protocolMax`, `tetherWire`, `journal` | Inclusive negotiated range, wire 0 for access and device, 6 for worker, journal format 1 |
 
 ```sh
 tool="$(swift build -c release --show-bin-path)/ixway-connect-release"
@@ -128,7 +155,9 @@ post-update probe. A Keychain or owner failure keeps the component disabled.
    system installer. Keep admission closed across restarts. Confirm the new
    local receipt against the installed code independently. Claim the single
    reconnect probe before executing it. Check current credentials and proxy
-   reachability for access. A worker also needs a new lease and one separately
+   reachability for access. For the device app require an approved enrollment,
+   verification of the pinned worker and confirmation that admission is
+   still closed. A worker also needs a new lease and one separately
    approved bounded test. Recheck custody and revocation. Reopening still
    requires current policy and consent.
 4. Halt on any failure or ambiguity. Never repeat an unacknowledged check.

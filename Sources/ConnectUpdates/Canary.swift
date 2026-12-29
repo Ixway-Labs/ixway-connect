@@ -42,12 +42,16 @@ public struct Drain: Codable, Equatable, Sendable {
 /// this probe. A check must have its own bounded operator permission.
 public enum Probe: Sendable {
   case access(credential: Bool, proxyCheck: Bool)
+  case device(enrollment: Bool, approvedWorker: Bool, admissionClosed: Bool)
   case worker(credential: Bool, freshLease: Bool, boundedCheck: Bool)
   case failed
 
   func require(_ component: Component) throws {
     switch (component, self) {
-    case (.access, .access(true, true)), (.worker, .worker(true, true, true)): break
+    case (.access, .access(true, true)),
+      (.device, .device(true, true, true)),
+      (.worker, .worker(true, true, true)):
+      break
     default: throw UpdateError.halted
     }
   }
