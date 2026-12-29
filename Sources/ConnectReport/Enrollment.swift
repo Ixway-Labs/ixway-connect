@@ -83,6 +83,7 @@ public struct DeviceSession: Sendable {
   public let policy: OwnerPolicy
   let deadline: Deadline
   public fileprivate(set) var approval: EnrollmentApproval? = nil
+  public fileprivate(set) var issuedCertificate: Data? = nil
 
   public var current: Bool { deadline.current() }
   public var expiresAtMS: Int64 { deadline.limit }
@@ -101,6 +102,7 @@ public actor Enrollment {
   public nonisolated let bootID = UUID()
   private let key: any DeviceSigner
   private let channelSHA256: String
+  private let registration: ChannelRegistration?
   private let policy: OwnerPolicy
   private let endpoint: any EnrollmentEndpoint
   private let path = "/v1/ixway/devices/"
@@ -115,6 +117,7 @@ public actor Enrollment {
     self.key = key
     self.policy = policy
     self.channelSHA256 = (SecCertificateCopyData(channelCertificate) as Data).digest
+    self.registration = nil
     self.endpoint = try Gateway(origin: key.binding.origin, trustAnchor: trustAnchor)
   }
 
@@ -124,6 +127,28 @@ public actor Enrollment {
   ) {
     self.key = signer
     self.channelSHA256 = certificateDER.digest
+    self.registration = nil
+    self.policy = policy
+    self.endpoint = endpoint
+  }
+
+  public init(
+    key: DeviceKey, channel: ChannelRegistration, policy: OwnerPolicy,
+    trustAnchor: Data? = nil
+  ) throws {
+    try self.init(
+      signer: key, registration: channel, policy: policy,
+      endpoint: Gateway(origin: key.binding.origin, trustAnchor: trustAnchor))
+  }
+
+  init(
+    signer: any DeviceSigner, registration: ChannelRegistration, policy: OwnerPolicy,
+    endpoint: any EnrollmentEndpoint
+  ) throws {
+    guard signer.point != registration.point else { throw EnrollmentError.untrustedPeer }
+    self.key = signer
+    self.registration = registration
+    self.channelSHA256 = registration.point.digest
     self.policy = policy
     self.endpoint = endpoint
   }
@@ -162,7 +187,7 @@ public actor Enrollment {
         throw EnrollmentError.invalidReply
       }
       return doc
-    case 409 where operation == "proof" || operation == "approval":
+    case 409 where ["proof", "approval", "certification"].contains(operation):
       throw EnrollmentError.awaitingApproval
     case 401, 403, 404, 422: throw EnrollmentError.denied
     default: throw EnrollmentError.unavailable
@@ -217,7 +242,8 @@ public actor Enrollment {
   /// A lost response may mean the gateway committed. Establish a new session
   /// with the same device key. Never replay a proof after an unknown outcome.
   public func finish() async throws -> DeviceSession {
-    try await finish(includeApproval: false)
+    guard registration == nil else { throw EnrollmentError.invalidPolicy }
+    return try await finish(includeApproval: false)
   }
 
   /// Request the approved owner and resource proposal over the same verified
@@ -235,24 +261,42 @@ public actor Enrollment {
     defer { busy = false }
     let parts = challenge.message.split(separator: 10)
     let token = parts[1]
-    let message =
-      includeApproval
-      ? Data("ixway.device-approval.v1\n".utf8) + token + Data([10]) + parts[2]
-      : challenge.message
+    let nonce = String(decoding: token, as: UTF8.self)
+    let digest = String(decoding: parts[2], as: UTF8.self)
+    var fields: Document = ["schema_version": 1, "challenge": nonce]
+    let purpose: String
+    if let registration {
+      purpose = "ixway.device-certification.v1"
+      let der = try await registration.signature(token: nonce, digest: digest, key: key)
+      fields["channel_signature"] = der.base64url
+      fields["channel_public_key"] = registration.point.base64url
+    } else {
+      purpose = includeApproval ? "ixway.device-approval.v1" : "ixway.device-pair.v1"
+    }
+    guard !stopped, !Task.isCancelled, challenge.deadline.current() else {
+      throw EnrollmentError.expired
+    }
+    let message = Data([purpose, nonce, digest].joined(separator: "\n").utf8)
     let signature = try key.prove(message)
-    let proof = try encode([
-      "schema_version": 1, "challenge": String(decoding: token, as: UTF8.self),
-      "signature": signature.base64url,
-    ])
+    fields["signature"] = signature.base64url
+    let proof = try encode(fields)
     let start = ContinuousClock.now
     let time = nowMS()
     do {
+      if let registration {
+        var envelope = try await lookup("certification", body: proof)
+        let certificate = try registration.check(
+          envelope.removeValue(forKey: "channel_certificate"))
+        var result = try approved(envelope, start, time, leafSHA256: certificate.digest)
+        result.issuedCertificate = certificate
+        return result
+      }
       if includeApproval {
         let envelope = try await lookup("approval", body: proof)
-        return try approved(envelope, start, time)
+        return try approved(envelope, start, time, leafSHA256: channelSHA256)
       }
       let receipt = try await lookup("proof", body: proof)
-      return try session(receipt, start, time)
+      return try session(receipt, start, time, leafSHA256: channelSHA256)
     } catch EnrollmentError.awaitingApproval {
       pending = challenge
       throw EnrollmentError.awaitingApproval
@@ -261,7 +305,9 @@ public actor Enrollment {
     }
   }
 
-  private func approved(_ envelope: Document, _ start: ContinuousClock.Instant, _ time: Int64)
+  private func approved(
+    _ envelope: Document, _ start: ContinuousClock.Instant, _ time: Int64, leafSHA256: String
+  )
     throws -> DeviceSession
   {
     guard envelope.count == 7, integer(envelope["schema_version"]) == 1,
@@ -278,7 +324,7 @@ public actor Enrollment {
       let generation = integer(envelope["policy_generation"]),
       let runtime = envelope["runtime_id"] as? String, runtime == "ollama"
     else { throw EnrollmentError.invalidReply }
-    var result = try session(receipt, start, time)
+    var result = try session(receipt, start, time, leafSHA256: leafSHA256)
     guard generation == result.enrollmentGeneration,
       result.expiresAtMS - approvedAt <= 30 * 86_400_000
     else {
@@ -289,14 +335,16 @@ public actor Enrollment {
     return result
   }
 
-  private func session(_ doc: Document, _ start: ContinuousClock.Instant, _ wall: Int64) throws
+  private func session(
+    _ doc: Document, _ start: ContinuousClock.Instant, _ wall: Int64, leafSHA256: String
+  ) throws
     -> DeviceSession
   {
     let binding = key.binding
     guard doc.count == 6, integer(doc["schema_version"]) == 1,
       doc["scopes"] as? [String] == scopes,
       doc["public_key_sha256"] as? String == key.point.digest,
-      doc["channel_sha256"] as? String == channelSHA256,
+      doc["channel_sha256"] as? String == leafSHA256,
       let expires = integer(doc["expires_at_ms"]),
       let fence = doc["fence"] as? Document, fence.count == 8,
       fence["installation_id"] as? String == binding.installationID.wire,
@@ -311,7 +359,7 @@ public actor Enrollment {
     guard deadline.current() else { throw EnrollmentError.expired }
     return try DeviceSession(
       receipt: encode(doc), fingerprint: key.point.digest, binding: binding,
-      bootID: bootID, channelSHA256: channelSHA256, enrollmentGeneration: generation,
+      bootID: bootID, channelSHA256: leafSHA256, enrollmentGeneration: generation,
       sessionGeneration: session, policy: policy, deadline: deadline)
   }
 }

@@ -166,7 +166,7 @@ struct DeviceWindow: View {
       if model.configured && model.problem == nil {
         Text("Pairing disclosure").font(.headline)
         Text(
-          "The issuer receives the device identity and key fingerprint. The gateway receives the installation, device and boot IDs, public key, worker certificate fingerprint, requested permissions and proposed limits."
+          "The gateway receives the installation, device and boot IDs, enrollment public key, worker key or certificate fingerprint, requested permissions and proposed limits. For online issuance, the worker also proves its public key to the gateway. The issuer receives that key and a temporary name."
         )
         Text(
           "The proposal includes Apple silicon, one shared slot, memory reserve, engine memory and the storage ceiling. Publishing inventory adds your schedule. The minimum free disk rule stays local."

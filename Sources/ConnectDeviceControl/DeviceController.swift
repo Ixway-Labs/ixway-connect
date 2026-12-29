@@ -204,7 +204,9 @@ public enum DeviceProblem: Equatable, Sendable {
         binding: row.binding, fingerprint: row.fingerprint, attempt: token)
       try ensure(token)
       let point = sha256(leaf.point)
-      guard point != row.fingerprint, point != row.lastPoint, leaf.digest != row.lastLeaf else {
+      guard point != row.fingerprint, point != row.lastPoint,
+        leaf.digest == nil || leaf.digest != row.lastLeaf
+      else {
         throw EnrollmentError.untrustedPeer
       }
       var prepared = row
@@ -267,8 +269,14 @@ public enum DeviceProblem: Equatable, Sendable {
         try await persist(row, token: token)
       }
       awaitingReceipt = true
-      let session = try await enrollment.finish()
+      let session = try await enrollment.finishWithApproval()
       try ensure(token)
+      if let issued = session.issuedCertificate {
+        guard row.lastLeaf == nil, sha256(issued) == session.channelSHA256 else {
+          throw EnrollmentError.stale
+        }
+        row.lastLeaf = session.channelSHA256
+      }
       review = nil
       let response = try await link.confirm(session: session, attempt: token)
       try ensure(token)

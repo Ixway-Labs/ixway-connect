@@ -32,10 +32,11 @@ It cannot control or display the state of a separately running device app.
 
 1. Check the complete HTTPS origin and installation ID with your operator.
    Refresh an old preview. Review the disclosure before consenting to send
-   the device identity and key fingerprint to the approved issuer. The
-   gateway receives the installation, device and boot IDs, public key,
-   worker certificate fingerprint, scopes and a proposal for Apple silicon,
-   one shared slot, memory reserve, engine memory and a storage ceiling.
+   the installation, device and boot IDs, device public key, worker key
+   or certificate fingerprint, scopes and a proposal for Apple silicon,
+   one shared slot, memory reserve, engine memory and a storage ceiling to the
+   gateway. For online issuance the worker proves its separate public key.
+   The approved issuer receives that public key and a temporary name.
    Publishing inventory adds the schedule. The free disk rule stays local.
    Choose **Request pairing code** only if these match your intent.
 2. Open **Review this Mac in browser**. Verify the gateway, signed-in owner,

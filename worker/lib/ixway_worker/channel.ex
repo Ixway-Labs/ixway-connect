@@ -4,8 +4,8 @@ defmodule IxwayWorker.Channel do
 
   Start this temporary child after local opt-in, separately from the physical
   work journal. Pin the approved server, issuer, installation, device and
-  durable key fingerprint in local configuration. Only public_key/1 goes to
-  the issuer. Give the same certified leaf to install/2 and to the signed
+  durable key fingerprint in local configuration. Only the public point and a domain-specific proof
+  go to the issuer. Give the same certified leaf to install/2 and to the signed
   service completing the device enrollment or session proof. The long-lived
   device signing key stays in secure storage outside this worker.
 
@@ -43,6 +43,26 @@ defmodule IxwayWorker.Channel do
   @doc "Return only the public P-256 point to the approved certificate issuer."
   @spec public_key(channel :: pid()) :: {:ok, binary()} | error()
   def public_key(channel), do: call(channel, :public)
+
+  @doc """
+  Prove possession for this device's pending enrollment. This accepts only
+  a canonical nonce and request digest. It never signs caller-provided text.
+  The independent device key must approve the same enrollment separately.
+  """
+  @spec certification(channel :: pid(), challenge :: binary(), digest :: binary()) ::
+          {:ok, binary()} | error()
+  def certification(channel, challenge, digest)
+      when is_binary(challenge) and byte_size(challenge) == 43 do
+    with {:ok, <<_::256>> = bytes} <- Base.url_decode64(challenge, padding: false),
+         ^challenge <- Base.url_encode64(bytes, padding: false),
+         true <- digest?(digest) do
+      call(channel, {:certification, challenge, digest})
+    else
+      _ -> {:error, :invalid_request}
+    end
+  end
+
+  def certification(_, _, _), do: {:error, :invalid_request}
 
   @doc "Accept one short-lived, operator-certified client leaf for this exact local key."
   @spec install(channel :: pid(), der :: binary()) :: {:ok, String.t()} | error()
@@ -117,6 +137,30 @@ defmodule IxwayWorker.Channel do
 
   def handle_call(:public, _, %{key: %{public: point}} = state),
     do: {:reply, {:ok, point}, state}
+
+  def handle_call({:certification, token, digest}, _, %{leaf: nil, worker: nil} = state) do
+    if mono() < state.deadline do
+      config = state.config
+
+      message =
+        Enum.join(
+          [
+            "ixway.channel-proof.v1",
+            config.installation_id,
+            config.device_id,
+            config.public_key_sha256,
+            token,
+            digest
+          ],
+          "\n"
+        )
+
+      key = :public_key.der_decode(:ECPrivateKey, state.key.key)
+      {:reply, {:ok, :public_key.sign(message, :sha256, key)}, state}
+    else
+      {:reply, {:error, :expired}, state}
+    end
+  end
 
   def handle_call({:install, der}, _, %{key: key, leaf: nil, worker: nil} = state) do
     if mono() < state.deadline and certified?(der, key.public, state.config.root) do

@@ -33,7 +33,13 @@ actor Endpoint: EnrollmentEndpoint {
   private var digest = ""
   private let challenge = Data(repeating: 113, count: 32).base64url
 
-  init(_ trust: DeviceTrust) { self.trust = trust }
+  let owner: UUID
+  let approved: Int64
+  init(_ trust: DeviceTrust, owner: UUID, approved: Int64) {
+    self.trust = trust
+    self.owner = owner
+    self.approved = approved
+  }
   func set(_ value: Outcome) { result = value }
 
   func fetch(_ path: String, body: Data?) throws -> (Int, Data) {
@@ -60,13 +66,13 @@ actor Endpoint: EnrollmentEndpoint {
           "expires_at_ms": nowMS() + 45_000,
         ])
       )
-    case "/v1/ixway/devices/proof":
+    case "/v1/ixway/devices/approval":
       proofs += 1
       let proof = try CheckedJSON.object(try #require(body))
       let signature = try parse(try #require(proof["signature"] as? String))
       let point = try parse(try #require(request["public_key"] as? String))
       let publicKey = try P256.Signing.PublicKey(x963Representation: point)
-      let message = Data("ixway.device-pair.v1\n\(challenge)\n\(digest)".utf8)
+      let message = Data("ixway.device-approval.v1\n\(challenge)\n\(digest)".utf8)
       let signed = try P256.Signing.ECDSASignature(derRepresentation: signature)
       guard publicKey.isValidSignature(signed, for: message) else { return (401, Data()) }
       switch result {
@@ -81,16 +87,21 @@ actor Endpoint: EnrollmentEndpoint {
       return try (
         200,
         encode([
-          "schema_version": 1,
-          "public_key_sha256": point.digest, "channel_sha256": request["channel_sha256"] as Any,
-          "expires_at_ms": nowMS() + 600_000, "scopes": ["inventory:write", "desired:read"],
-          "fence": [
-            "installation_id": trust.installationID.wire,
-            "device_id": request["device_id"] as Any,
-            "device_boot_id": request["device_boot_id"] as Any,
-            "runtime_id": NSNull(), "runtime_boot_id": NSNull(), "desired_generation": 0,
-            "enrollment_generation": result == .changedGeneration ? 2 : 1,
-            "session_generation": generation,
+          "schema_version": 1, "owner_id": owner.wire, "proposal": request["proposal"] as Any,
+          "approved_at_ms": approved, "policy_generation": result == .changedGeneration ? 2 : 1,
+          "runtime_id": "ollama",
+          "receipt": [
+            "schema_version": 1,
+            "public_key_sha256": point.digest, "channel_sha256": request["channel_sha256"] as Any,
+            "expires_at_ms": nowMS() + 600_000, "scopes": ["inventory:write", "desired:read"],
+            "fence": [
+              "installation_id": trust.installationID.wire,
+              "device_id": request["device_id"] as Any,
+              "device_boot_id": request["device_boot_id"] as Any,
+              "runtime_id": NSNull(), "runtime_boot_id": NSNull(), "desired_generation": 0,
+              "enrollment_generation": result == .changedGeneration ? 2 : 1,
+              "session_generation": generation,
+            ] as [String: Any],
           ] as [String: Any],
         ])
       )
@@ -268,7 +279,7 @@ private final class Current: @unchecked Sendable {
 
   init() throws {
     trust = try DeviceTrust(origin: "https://device.example.invalid", installationID: UUID())
-    endpoint = Endpoint(trust)
+    endpoint = Endpoint(trust, owner: link.owner, approved: link.approved)
     vault = MemoryVault(endpoint)
     device = DeviceController(trust: trust, link: link, vault: vault, readings: readings.input())
     limits.idleAllowed = true

@@ -70,7 +70,11 @@ struct Registration: Codable, Equatable, Sendable {
   func approved(_ response: DeviceApproval, session: DeviceSession) throws -> (
     ApprovedPolicy, Registration
   ) {
-    guard session.current, response.receipt == session.receipt, session.binding == (try binding),
+    guard session.current, let approval = session.approval, approval.ownerID == response.ownerID,
+      approval.approvedAtMS == response.approvedAtMS,
+      approval.policyGeneration == response.policyGeneration,
+      approval.runtimeID == response.runtimeID,
+      response.receipt == session.receipt, session.binding == (try binding),
       session.fingerprint == fingerprint, session.channelSHA256 == lastLeaf,
       session.sessionGeneration > sessionGeneration, session.policy == (try budget.policy()),
       response.runtimeID == "ollama", response.ownerID != UUID.zero

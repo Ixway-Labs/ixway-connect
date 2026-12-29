@@ -95,10 +95,15 @@ actor DeviceVault: IdentityVault {
   }
 
   func enrollment(_ row: Registration, leaf: DeviceLeaf, trust: DeviceTrust) throws -> Enrollment {
-    guard try load() == row, row.matches(trust),
-      let certificate = SecCertificateCreateWithData(nil, leaf.certificate as CFData)
-    else { throw EnrollmentError.stale }
+    guard try load() == row, row.matches(trust) else { throw EnrollmentError.stale }
     let key = try DeviceKey.load(row.binding, fingerprint: row.fingerprint)
+    if let registration = leaf.pending {
+      return try Enrollment(
+        key: key, channel: registration, policy: row.budget.policy(),
+        trustAnchor: trust.anchor)
+    }
+    guard let certificate = SecCertificateCreateWithData(nil, leaf.certificate as CFData)
+    else { throw EnrollmentError.stale }
     return try Enrollment(
       key: key, channelCertificate: certificate, policy: row.budget.policy(),
       trustAnchor: trust.anchor)

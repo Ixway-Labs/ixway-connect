@@ -33,8 +33,17 @@ func sha256(_ data: Data) -> String {
 /// Check the actual worker public point against its DER before enrollment.
 public struct DeviceLeaf: Sendable {
   let certificate: Data
+  let pending: ChannelRegistration?
   let point: Data
-  var digest: String { sha256(certificate) }
+  var digest: String? { pending == nil ? sha256(certificate) : nil }
+
+  /// Defer local installation until the gateway has checked both browser
+  /// decisions and independently authenticated both keys.
+  public init(registration: ChannelRegistration) {
+    self.pending = registration
+    self.point = registration.point
+    self.certificate = Data()
+  }
 
   public init(certificateDER: Data, channelPublicPoint: Data) throws {
     guard (1...16_384).contains(certificateDER.count), channelPublicPoint.count == 65,
@@ -44,6 +53,7 @@ public struct DeviceLeaf: Sendable {
       let key = SecCertificateCopyKey(leaf),
       SecKeyCopyExternalRepresentation(key, nil) as Data? == channelPublicPoint
     else { throw EnrollmentError.untrustedPeer }
+    pending = nil
     certificate = certificateDER
     point = channelPublicPoint
   }
