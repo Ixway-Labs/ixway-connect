@@ -33,10 +33,18 @@ stage_access() {
   swift build --scratch-path "$scratch/swift" -j 3 -c release --product ixway-connect-service \
     -Xswiftc -warnings-as-errors -Xswiftc -debug-prefix-map -Xswiftc "$(pwd -P)=."
   local list executable="$contents/Helpers/ixway-connect-service"
-  list=$(find "$scratch/swift" -path '*Release*/ixway-connect-service.LinkFileList' -type f)
+  # Xcode's SwiftPM and Swift Build use different product layouts.
+  list=$(find "$scratch/swift" -type f \
+    \( -path '*Release*/ixway-connect-service.LinkFileList' -o \
+       -path '*/release/ixway-connect-service.product/Objects.LinkFileList' \))
   [[ -f "$list" ]] || { echo "Expected one Swift Build link file" >&2; exit 1; }
+  # Native SwiftPM namespaces the entry point and supplies a linker alias.
+  local entry=()
+  if [[ "$list" == */Objects.LinkFileList ]]; then
+    entry=(-Xlinker -alias -Xlinker _ConnectService_main -Xlinker _main)
+  fi
   swiftc -target arm64-apple-macosx14.0 -no-stdlib-rpath -no-toolchain-stdlib-rpath \
-    -Xlinker -S -o "$executable" @"$list"
+    -Xlinker -S ${entry[@]+"${entry[@]}"} -o "$executable" @"$list"
   "$executable" --check
 }
 
