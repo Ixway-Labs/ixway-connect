@@ -84,6 +84,13 @@ public struct ProxyScope: Sendable, Equatable {
 /// It owns renewal and revocation. Never return a refresh, trace or worker secret.
 public protocol ProxyIssuer: Sendable {
   func credential(for tool: ProxyTool) async throws -> ToolCredential
+  var approvedTrustAnchor: Data? { get }
+  func completed(_ tool: ProxyTool, started: ContinuousClock.Instant) async
+}
+
+extension ProxyIssuer {
+  public var approvedTrustAnchor: Data? { nil }
+  public func completed(_ tool: ProxyTool, started: ContinuousClock.Instant) async {}
 }
 
 public struct ToolCredential: Sendable, CustomStringConvertible, CustomReflectable {

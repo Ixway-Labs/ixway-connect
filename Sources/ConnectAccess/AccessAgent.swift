@@ -1,0 +1,403 @@
+import ConnectProxy
+import ConnectServiceCore
+import ConnectWire
+import Foundation
+
+/// This pointer is also in the service Keychain. It contains enough metadata to
+/// recover tool settings even after a grant expires or is withdrawn.
+struct Binding: Codable, Sendable {
+  static let index = UUID(uuidString: "25ac338d-98b0-4c1c-b675-fc70c88fb8dd")!
+  let version: Int
+  let slot: UUID
+  let localID: UUID
+  let origin: String
+  let projectID: UUID
+  let project: String
+  let tools: [ProxyTool: ToolRule]
+  var enabled: Bool
+  var revocationConfirmed: Bool?
+
+  init(_ grant: Grant) throws {
+    version = 1
+    slot = UUID()
+    localID = UUID()
+    origin = grant.issuer
+    projectID = grant.projectID
+    project = grant.projectName
+    tools = try grant.scope().tools
+    enabled = true
+  }
+
+  func save(to store: any AccessSecretStore) throws {
+    try store.write(JSONEncoder().encode(self), for: Self.index)
+  }
+
+  func scope() throws -> ProxyScope {
+    guard version == 1, slot != localID, slot != Self.index, localID != Self.index else {
+      throw ConnectionIssue.keychain
+    }
+    return try ProxyScope(origin: origin, projectID: projectID, tools: tools)
+  }
+}
+
+private final class Health: @unchecked Sendable {
+  private let lock = NSLock()
+  private var value: AccessState = .signedOut
+  func read() -> AccessState { lock.withLock { value } }
+  func update(_ state: AccessState) { lock.withLock { value = state } }
+}
+
+public actor AccessAgent {
+  private let current = Health()
+  public nonisolated var health: AccessState { current.read() }
+  private let store: any AccessSecretStore
+  private let home: URL
+  private let environment: [String: String]
+  private let projectDirectory: URL?
+  private let trust: Data?
+  private var callback: Callback?
+  private var browser: BrowserGrant?
+  private var pendingOrigin: String?
+  private var issue: ConnectionIssue?
+  private var busy = false
+  private var reachable: Bool?
+  private var account: Binding?
+  private var vault: GrantVault?
+  private var proxy: LoopbackProxy?
+  private var settings: ToolConfigurations?
+  private var review: (id: UUID, plan: ToolPlan, expires: ContinuousClock.Instant)?
+
+  public init(store: KeychainAccessStore) {
+    self.init(
+      secrets: store, home: FileManager.default.homeDirectoryForCurrentUser,
+      environment: ProcessInfo.processInfo.environment)
+  }
+
+  init(
+    secrets: any AccessSecretStore, home: URL, environment: [String: String],
+    projectDirectory: URL? = nil, trust: Data? = nil
+  ) {
+    self.store = secrets
+    self.home = home
+    self.environment = environment
+    self.projectDirectory = projectDirectory
+    self.trust = trust
+  }
+
+  public func restoreSession() async {
+    guard !busy, account == nil, browser == nil else { return }
+    busy = true
+    defer { busy = false }
+    do {
+      issue = nil
+      guard let data = try store.read(Binding.index) else { return }
+      let saved = try JSONDecoder().decode(Binding.self, from: data)
+      try attach(saved, create: false)
+      if saved.enabled { try await start() }
+    } catch { issue = problem(error) }
+  }
+
+  private func attach(_ binding: Binding, create: Bool) throws {
+    let scope = try binding.scope()
+    let api = try Gateway(origin: binding.origin, trustAnchor: trust)
+    let identity = try LocalIdentity(
+      keyID: binding.localID, scope: scope, store: store, create: create)
+    let settings = try ToolConfigurations(
+      identity: identity, home: home,
+      environment: environment, projectDirectory: projectDirectory)
+    let vault = GrantVault(slot: binding.slot, store: store, api: api, scope: scope, trust: trust)
+    self.account = binding
+    self.settings = settings
+    self.vault = vault
+    proxy = LoopbackProxy(identity: identity, issuer: vault)
+  }
+
+  public func perform(_ command: AccessCommand) async -> AccessView {
+    if case .inspect = command {
+      var result = await snapshot()
+      result.operationPending = busy
+      if busy { result.canUnregister = false }
+      return result
+    }
+    if case .retrySession = command {
+      await restoreSession()
+      return await perform(.inspect)
+    }
+    guard !busy else { return AccessView(issue: .busy) }
+    busy = true
+    defer { busy = false }
+    issue = nil
+    do {
+      if case .signIn(let origin) = command {
+        let url = try await signIn(origin)
+        var view = await snapshot()
+        view.browserURL = url
+        return view
+      }
+      if case .cancel = command {
+        browser = nil
+        callback?.stop()
+        callback = nil
+        pendingOrigin = nil
+        return await snapshot()
+      }
+      guard browser == nil, let vault, let settings, let proxy else { throw ConnectionIssue.stale }
+      switch command {
+      case .start:
+        try await start()
+      case .stop:
+        try await stop()
+      case .review(let ids):
+        review = nil
+        review = (UUID(), try settings.preview(try tools(ids), proxy: proxy), .now + .seconds(300))
+      case .apply(let id):
+        guard let pending = review, id == pending.id, .now < pending.expires else {
+          throw ConnectionIssue.invalidReview
+        }
+        review = nil
+        // Recheck current membership and model scope just before writing.
+        try await diagnose()
+        guard .now < pending.expires else { throw ConnectionIssue.invalidReview }
+        try settings.apply(pending.plan, proxy: proxy)
+        await vault.resetResponses(pending.plan.rows.map(\.tool))
+      case .restore(let ids):
+        review = nil
+        let selected = try tools(ids)
+        try settings.disconnect(selected)
+        await vault.resetResponses(selected)
+      case .recover:
+        review = nil
+        try settings.recover()
+        await vault.resetResponses(ProxyTool.allCases)
+      case .diagnose:
+        try await diagnose()
+      case .rotate:
+        _ = try await vault.rotate()
+        reachable = true
+      case .revoke:
+        try await stop()
+        try await vault.revoke()
+        if var saved = account {
+          saved.revocationConfirmed = true
+          try saved.save(to: store)
+          account = saved
+        }
+      case .forget:
+        try await forget()
+      default: throw ConnectionIssue.busy
+      }
+    } catch { issue = problem(error) }
+    return await snapshot()
+  }
+
+  private func tools(_ ids: [String]) throws -> [ProxyTool] {
+    let tools = ids.compactMap(ProxyTool.init(rawValue:))
+    guard !tools.isEmpty, tools.count == ids.count, Set(tools).count == tools.count,
+      tools.allSatisfy({ account?.tools[$0] != nil })
+    else { throw ConnectionIssue.noTools }
+    return tools
+  }
+
+  private func signIn(_ origin: String) async throws -> URL {
+    guard account == nil, try store.read(Binding.index) == nil else {
+      throw ConnectionIssue.mustRestore
+    }
+    guard browser == nil else { throw ConnectionIssue.busy }
+    let challenge = try BrowserGrant(origin: origin)
+    let api = try Gateway(origin: origin, trustAnchor: trust)
+    try await BrowserGrant.discover(api)
+    let listener = try Callback(challenge) { [weak self] result, port in
+      Task { await self?.finish(challenge, result: result, port: port, api: api) }
+    }
+    let url = try listener.start()
+    browser = challenge
+    pendingOrigin = origin
+    callback = listener
+    return url
+  }
+
+  private func finish(
+    _ challenge: BrowserGrant, result: BrowserGrant.Result?, port: UInt16, api: Gateway
+  ) async {
+    guard browser?.state == challenge.state else { return }
+    callback = nil
+    busy = true
+    defer {
+      browser = nil
+      busy = false
+    }
+    switch result {
+    case nil: issue = .interrupted
+    case .denied: issue = .denied
+    case .success(let code):
+      do {
+        let grant: Grant
+        do { grant = try await challenge.exchange(code, port: port, api: api) } catch let error
+          as ConnectionIssue
+        { throw error } catch { throw ConnectionIssue.uncertain }
+        let binding = try Binding(grant)
+        do {
+          try store.write(JSONEncoder().encode(grant), for: binding.slot)
+          try attach(binding, create: true)
+          try binding.save(to: store)
+        } catch {
+          clear()
+          try? store.remove(binding.localID)
+          try? store.remove(binding.slot)
+          // A server-side grant can exist even after the local write fails.
+          do { try await grant.revoke(api) } catch {
+            issue = .uncertain
+            return
+          }
+          throw ConnectionIssue.keychain
+        }
+        pendingOrigin = nil
+        reachable = true
+        try await start()
+      } catch { issue = problem(error) }
+    }
+  }
+
+  private func start() async throws {
+    guard let vault, let proxy, let settings, var binding = account else {
+      throw ConnectionIssue.stale
+    }
+    let info = try settings.status()
+    guard !info.pendingRecovery else { throw ConnectionIssue.pendingRecovery }
+    try await vault.resume()
+    do {
+      try proxy.start(port: info.port ?? 0)
+      current.update(proxy.state)
+      if !binding.enabled {
+        binding.enabled = true
+        try binding.save(to: store)
+        account = binding
+      }
+    } catch {
+      proxy.stop()
+      await vault.stop()
+      throw error
+    }
+  }
+
+  private func stop() async throws {
+    review = nil
+    proxy?.stop()
+    await vault?.stop()
+    current.update(.stopped)
+    if var saved = account, saved.enabled {
+      saved.enabled = false
+      try saved.save(to: store)
+      account = saved
+    }
+  }
+
+  private func clear() {
+    proxy?.stop()
+    proxy = nil
+    current.update(.signedOut)
+    settings = nil
+    vault = nil
+    review = nil
+    account = nil
+    reachable = nil
+  }
+
+  private func forget() async throws {
+    guard let binding = account, let settings, let vault else { throw ConnectionIssue.stale }
+    let status = try settings.status()
+    guard !status.pendingRecovery else { throw ConnectionIssue.pendingRecovery }
+    guard status.configured.isEmpty else { throw ConnectionIssue.mustRestore }
+    try await stop()
+    try await vault.forget()
+    try store.remove(Binding.index)
+    clear()
+    try store.remove(binding.localID)
+  }
+
+  private func diagnose() async throws {
+    guard let binding = account, let proxy else { throw ConnectionIssue.stale }
+    reachable = false
+    do {
+      try await withThrowingTaskGroup(of: Void.self) { group in
+        for tool in binding.tools.keys { group.addTask { try await proxy.check(tool) } }
+        try await group.waitForAll()
+      }
+      reachable = true
+    } catch ProxyError.signedOut {
+      try await stop()
+      throw ConnectionIssue.invalidGrant
+    } catch ProxyError.invalidScope {
+      try await stop()
+      throw ConnectionIssue.wrongScope
+    } catch {
+      throw ConnectionIssue.unavailable
+    }
+  }
+
+  private func snapshot() async -> AccessView {
+    var view = AccessView(issue: issue)
+    view.awaitingBrowser = browser != nil
+    view.origin = pendingOrigin
+    guard let binding = account, let settings, let vault, let proxy else {
+      if browser == nil {
+        do {
+          view.canUnregister = try store.read(Binding.index) == nil
+          if !view.canUnregister { view.issue = .keychain }
+        } catch { view.issue = .keychain }
+      }
+      return view
+    }
+    view.origin = binding.origin
+    view.project = binding.project
+    view.projectID = binding.projectID
+    view.port = proxy.port
+    view.state = proxy.state
+    current.update(view.state)
+    view.reachable = reachable
+    do {
+      let info = try settings.status()
+      let responses = await vault.responses
+      view.recovery = info.pendingRecovery
+      view.tools = try ProxyTool.allCases.compactMap { tool in
+        guard let rule = binding.tools[tool] else { return nil }
+        let manual = try settings.manual(tool)
+        return ToolSummary(
+          id: tool.rawValue, model: rule.model, login: rule.login.rawValue,
+          configured: info.configured.contains(tool), changed: info.changed.contains(tool),
+          remoteEndpoint: manual.endpoint, instructions: manual.instructions,
+          lastResponse: responses[tool])
+      }
+      if let review, review.expires > .now {
+        view.reviewID = review.id
+        view.review = review.plan.rows.map { row in
+          ReviewRow(
+            id: row.tool.rawValue, file: row.path, endpoint: row.endpoint, notices: row.notices)
+        }
+      }
+      if let grant = try await vault.load() {
+        view.expires = grant.expires
+        view.grantExpires = grant.grantExpires
+        view.traces = grant.traceToken != nil
+        if grant.grantExpires <= Date() { view.issue = .expired }
+      } else {
+        view.revoked = binding.revocationConfirmed == true
+        view.credentialMissing = !view.revoked
+        if !view.revoked { view.issue = .stale }
+      }
+    } catch { view.issue = issue ?? problem(error) }
+    return view
+  }
+
+  private func problem(_ error: Error) -> ConnectionIssue {
+    switch error {
+    case let issue as ConnectionIssue: return issue
+    case ProxyError.portUnavailable, ProxyError.stopped: return .listener
+    case ProxyError.recoveryRequired: return .pendingRecovery
+    case ProxyError.offline, is GatewayError: return .unavailable
+    case ProxyError.missingKey, ProxyError.invalidKey, is ServiceError: return .keychain
+    case is ProxyError: return .conflict
+    default: return .unavailable
+    }
+  }
+}

@@ -7,10 +7,13 @@ let package = Package(
   products: [
     .library(name: "ConnectProxy", targets: ["ConnectProxy"]),
     .library(name: "ConnectServiceCore", targets: ["ConnectServiceCore"]),
+    .executable(name: "ixway-connect", targets: ["ConnectApp"]),
     .executable(name: "ixway-connect-service", targets: ["ConnectService"]),
   ],
   targets: [
     .target(name: "ConnectWire"),
+    .target(name: "ConnectUI", dependencies: ["ConnectServiceCore", "ConnectPreview"]),
+    .executableTarget(name: "ConnectApp", dependencies: ["ConnectUI"]),
     .target(name: "ConnectReport", dependencies: ["ConnectPreview", "ConnectWire"]),
     .testTarget(
       name: "ConnectReportTests", dependencies: ["ConnectReport", "ConnectPreview", "ConnectWire"]),
@@ -19,7 +22,13 @@ let package = Package(
     .target(name: "ConnectServiceCore"),
     .target(name: "ConnectProxy", dependencies: ["ConnectServiceCore", "ConnectWire"]),
     .testTarget(name: "ConnectProxyTests", dependencies: ["ConnectProxy", "ConnectServiceCore"]),
-    .executableTarget(name: "ConnectService", dependencies: ["ConnectServiceCore"]),
+    .target(
+      name: "ConnectAccess", dependencies: ["ConnectServiceCore", "ConnectProxy", "ConnectWire"]),
+    .testTarget(
+      name: "ConnectAccessTests",
+      dependencies: ["ConnectServiceCore", "ConnectProxy", "ConnectWire", "ConnectAccess"]),
+    .executableTarget(
+      name: "ConnectService", dependencies: ["ConnectServiceCore", "ConnectAccess"]),
     .testTarget(name: "ConnectServiceCoreTests", dependencies: ["ConnectServiceCore"]),
   ],
   swiftLanguageModes: [.v6]

@@ -1,11 +1,12 @@
-import CFNetwork
 import ConnectServiceCore
+import ConnectWire
 import Foundation
 import Network
 
 /// A single request with a single upstream owner. The socket callbacks,
 /// cancellation and URLSession delegates run on this exchange's serial queue.
 final class Exchange: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+  private let started = ContinuousClock.now
   private let socket: NWConnection
   private let port: UInt16
   private let identity: LocalIdentity
@@ -128,21 +129,9 @@ final class Exchange: NSObject, URLSessionDataDelegate, @unchecked Sendable {
 
   private func send(_ draft: URLRequest, key: String) {
     guard !ending, !closed else { return }
-    let config = URLSessionConfiguration.ephemeral
-    config.httpCookieStorage = nil
-    config.urlCache = nil
-    config.urlCredentialStorage = nil
-    config.httpShouldSetCookies = false
-    config.waitsForConnectivity = false
+    let config = Gateway.configuration()
     config.timeoutIntervalForRequest = 90
     config.timeoutIntervalForResource = 300
-    config.connectionProxyDictionary = [
-      kCFNetworkProxiesHTTPEnable as String: false,
-      kCFNetworkProxiesHTTPSEnable as String: false,
-      kCFNetworkProxiesSOCKSEnable as String: false,
-      kCFNetworkProxiesProxyAutoConfigEnable as String: false,
-      kCFNetworkProxiesProxyAutoDiscoveryEnable as String: false,
-    ]
     let callbacks = OperationQueue()
     callbacks.maxConcurrentOperationCount = 1
     callbacks.underlyingQueue = queue
@@ -167,9 +156,8 @@ final class Exchange: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     completionHandler:
       @escaping @Sendable (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
   ) {
-    let server =
-      challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust
-    completionHandler(server ? .performDefaultHandling : .cancelAuthenticationChallenge, nil)
+    Gateway.evaluate(
+      challenge, anchor: issuer.approvedTrustAnchor, completionHandler: completionHandler)
   }
 
   func urlSession(
@@ -271,6 +259,11 @@ final class Exchange: NSObject, URLSessionDataDelegate, @unchecked Sendable {
       // Never emit a second status line or a successful end after partial output.
       if committed { close() } else { reject(.badGateway) }
       return
+    }
+    if let request, request.method == "POST", !request.path.contains("count_tokens"),
+      let reply = task.response as? HTTPURLResponse, (200..<300).contains(reply.statusCode)
+    {
+      Task { [issuer, started] in await issuer.completed(request.tool, started: started) }
     }
     completed = true
     drain()

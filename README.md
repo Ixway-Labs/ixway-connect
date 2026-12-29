@@ -27,7 +27,7 @@ Connect has its own version and release process. A release custodian must verify
 the source pair, compatibility tests, dependency inventory, signatures,
 notarization and rollback policy before a build is eligible for distribution.
 
-### Native access service
+### Mac app and access service
 
 The experimental service targets Apple Silicon and macOS 14 or later.
 Use the Swift 6.4.2 Apple toolchain with Swift Build. Run from the repository
@@ -45,11 +45,42 @@ a model runtime, gateway access or a sharing grant. The test wrapper uses
 Swift Testing. If Command Line Tools has a stale private manifest interface,
 the wrapper selects the current public interface in temporary storage.
 
-Staging lays out the helper under `Contents/Helpers` and its per-user
-LaunchAgent under `Contents/Library/LaunchAgents` for a future signed
-`Ixway Connect.app`. It does not install or register anything. The local
-check performs an anonymous XPC round trip. The service shell currently
-reports stopped until an access proxy supplies its state.
+Staging builds the SwiftUI app in `Contents/MacOS`, its helper in
+`Contents/Helpers` and the per-user LaunchAgent in
+`Contents/Library/LaunchAgents`. The output is an unsigned development tree.
+The local check performs an anonymous XPC round trip without installation or
+registration. A signed `Ixway Connect.app` and a compatible test gateway with
+personal access enabled are prerequisites for the following experiment.
+
+1. In **My tools**, enable the background service. If macOS asks for approval,
+   allow the item in System Settings → General → Login Items & Extensions.
+   Enter the exact HTTPS gateway origin. Check that same address in your
+   browser, select a project and approve a model and login mode for each tool.
+   Trace upload permission is separate. The service does not upload traces.
+2. Run **Doctor** for a model check without generating text. Close your tools,
+   review the proposed changes and apply them. Codex uses Responses and Claude
+   Code uses Messages. Each receives its own local credential. A gateway login
+   can use project providers and approved translations. Client login keeps
+   the provider login in your tool and requires a compatible passthrough.
+3. Restart each tool. Check for shell, project and managed settings that can
+   override a selection made by a login service. In a disposable test project,
+   send a synthetic prompt only after checking the active configuration and
+   budget. Confirm each proxy response and the actual route at the gateway.
+   The time of the last response is held in memory. A response alone cannot
+   establish which upstream handled a request.
+4. A stopped or offline proxy leaves the tool pointed at loopback. For a
+   remote machine, use the manual instructions on the tool card and a separate
+   scoped credential. Never export a local key. If a renewal outcome is
+   unknown, use **Personal connections in browser** to revoke the grant
+   before starting over.
+5. **Service** separates revocation, settings restoration and local removal.
+   Connect refuses to overwrite unrelated edits. Preserve them before you
+   reconcile a conflict. Recover any interrupted change, restore the tools,
+   remove local access, then remove the login item. Move the app to the Trash
+   only after resolving any independently installed worker.
+
+**Share this Mac** offers an optional offline disclosure preview. Opening it
+does not boot a worker or enroll a device.
 
 - The containing app calls `ServiceAgent` for status, explicit registration
   and removal through [SMAppService](https://developer.apple.com/documentation/servicemanagement/smappservice).

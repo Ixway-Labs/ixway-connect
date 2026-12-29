@@ -1,3 +1,4 @@
+import ConnectAccess
 import ConnectServiceCore
 import Foundation
 
@@ -7,8 +8,13 @@ do {
   guard geteuid() != 0 else { throw ServiceError.untrustedIdentity }
   switch Array(CommandLine.arguments.dropFirst()) {
   case ["--serve"]:
-    _ = try KeychainAccessStore()
-    let host = try ServiceHost { .stopped }
+    let access = try AccessAgent(store: KeychainAccessStore())
+    let starting = Task { await access.restoreSession() }
+    let host = try ServiceHost(
+      handler: { action in
+        await starting.value
+        return await access.perform(action)
+      }, state: { access.health })
     host.start()
     withExtendedLifetime(host) {
       RunLoop.main.run()

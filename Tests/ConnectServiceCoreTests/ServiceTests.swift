@@ -162,6 +162,10 @@ private final class UnsupportedPeer: NSObject, NSXPCListenerDelegate, ServiceCon
     return true
   }
 
+  func perform(_ request: Data, withReply reply: @escaping @Sendable (Data) -> Void) {
+    reply(Data())
+  }
+
   func status(withReply reply: @escaping (Int, Int) -> Void) {
     reply(version, state)
   }

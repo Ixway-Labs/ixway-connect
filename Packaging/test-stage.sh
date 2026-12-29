@@ -23,7 +23,11 @@ cp -R "$1" "$scratch/Access Only"
 contents="$scratch/Access Only/Contents"
 helper="$contents/Helpers/ixway-connect-service"
 "$here/audit.sh" "$scratch/Access Only"
-[[ $(find "$contents" -type f | wc -l) -eq 4 ]]
+[[ $(find "$contents" -type f | wc -l) -eq 6 ]]
+[[ -x "$contents/MacOS/ixway-connect" ]]
+[[ $(plutil -extract CFBundleExecutable raw "$contents/Info.plist") == ixway-connect ]]
+[[ $(plutil -extract CFBundleIdentifier raw "$contents/Info.plist") == ai.ixway.connect ]]
+[[ $(plutil -extract CFBundleShortVersionString raw "$contents/Info.plist") == "$(cat "$here/../VERSION")" ]]
 cmp "$here/../LICENSE" "$contents/Resources/LICENSE"
 /usr/bin/env -i HOME="$HOME" PATH=/usr/bin:/bin "$helper" --check
 reject 1 "$helper" --serve

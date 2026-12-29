@@ -1,0 +1,182 @@
+import ConnectServiceCore
+import ServiceManagement
+import SwiftUI
+
+extension Dashboard {
+  @ViewBuilder var messages: some View {
+    if let problem = model.serviceError ?? access.issue?.message {
+      Label(problem, systemImage: "exclamationmark.triangle")
+        .padding(12).background(Color.orange.opacity(0.13), in: RoundedRectangle(cornerRadius: 10))
+    } else if let feedback = model.feedback {
+      Label(feedback, systemImage: "checkmark.circle")
+        .padding(12).background(Color.green.opacity(0.11), in: RoundedRectangle(cornerRadius: 10))
+    }
+  }
+
+  var setup: some View {
+    VStack(alignment: .leading, spacing: 12) {
+      if model.requiresApproval || model.unavailable {
+        heading("Allow the background service")
+        Text(
+          "Open System Settings → General → Login Items & Extensions. Allow Ixway Connect to run in the background. Return here to check the service."
+        )
+        Button("Open Login Items") { SMAppService.openSystemSettingsLoginItems() }
+          .buttonStyle(.borderedProminent)
+      } else {
+        heading("Connect your tools")
+        Text(
+          "Use Codex and Claude Code with your project at Ixway. Keep your existing settings until you review and approve changes."
+        )
+        GroupBox {
+          VStack(alignment: .leading, spacing: 11) {
+            Label("Runs at login for your account", systemImage: "person.crop.circle")
+            Label("Keeps your gateway credentials in Keychain", systemImage: "key")
+            Label("Listens only on this Mac", systemImage: "lock.shield")
+          }.padding(6).frame(maxWidth: .infinity, alignment: .leading)
+        }
+        Text("Enable the local service to start. You can remove it under Service.")
+        Button("Enable background service") { model.register(true) }
+          .buttonStyle(.borderedProminent).controlSize(.large)
+      }
+      Text("Hardware sharing is optional and stays off.").foregroundStyle(.secondary)
+    }
+  }
+
+  var signIn: some View {
+    VStack(alignment: .leading, spacing: 12) {
+      if access.issue == .keychain && !access.canUnregister {
+        heading("Reopen saved access")
+        Text(
+          "Unlock Keychain and retry the saved connection. Your settings have not been replaced.")
+        Button("Retry saved access") { model.send(.retrySession) }
+      } else if access.awaitingBrowser {
+        heading("Complete sign-in in your browser")
+        Text(
+          "Check the address, project and models before approving. If the browser is on another machine, cancel and start again on this Mac."
+        )
+        Text(access.origin ?? "").font(.body.monospaced()).textSelection(.enabled)
+        Button("Cancel sign-in") { model.send(.cancel) }.keyboardShortcut(.cancelAction)
+      } else {
+        heading("Sign in to Ixway")
+        Text(
+          "Use your organization’s gateway address. Your browser will open to confirm your identity and select a project."
+        )
+        TextField("Gateway address", text: $model.url, prompt: Text("https://gateway.example"))
+          .textFieldStyle(.roundedBorder).controlSize(.large)
+          .onSubmit { if !model.url.isEmpty { model.send(.signIn(model.url)) } }
+        Button("Continue in browser", systemImage: "arrow.up.right.square") {
+          model.send(.signIn(model.url))
+        }
+        .buttonStyle(.borderedProminent).controlSize(.large)
+        .disabled(model.url.isEmpty)
+        Text(
+          "Model requests may use your project budget. You can decline trace uploads and hardware sharing."
+        )
+        .foregroundStyle(.secondary)
+      }
+      if let origin = access.origin { personal(origin) }
+    }
+  }
+
+  func personal(_ origin: String) -> some View {
+    Group {
+      if let site = URL(string: origin + "/me/connect"), site.scheme == "https" {
+        Link("Personal connections in browser", destination: site)
+      }
+    }
+  }
+
+  @ViewBuilder var connection: some View {
+    VStack(alignment: .leading, spacing: 9) {
+      heading(access.project ?? "Your project")
+      Text(access.origin ?? "").textSelection(.enabled)
+      if let id = access.projectID {
+        Text(id.uuidString.lowercased()).font(.caption.monospaced()).textSelection(.enabled)
+          .foregroundStyle(.secondary)
+      }
+      if let grant = access.grantExpires {
+        Text("Renewable until \(grant.formatted())")
+      }
+      if let expiry = access.expires { Text("Credential expires \(expiry.formatted())") }
+      Text(
+        access.expires == nil
+          ? "Check trace permission in the browser"
+          : access.traces ? "Trace permission granted" : "Trace permission off"
+      )
+      .foregroundStyle(.secondary)
+      if let port = access.port {
+        Text(verbatim: "127.0.0.1:\(port)").font(.body.monospaced())
+      }
+      if !access.revoked && !access.credentialMissing {
+        HStack {
+          Button(access.port == nil ? "Start proxy" : "Stop proxy") {
+            model.send(access.port == nil ? .start : .stop)
+          }
+          Button("Run doctor") { model.send(.diagnose) }
+            .disabled(access.port == nil)
+          Button("Renew") { model.send(.rotate) }
+        }
+        Text(
+          "Doctor checks each model through the local proxy without generating text. It can renew expiring access."
+        )
+        .font(.callout).foregroundStyle(.secondary)
+      } else if access.credentialMissing {
+        Label(
+          "Local credential missing. Check the grant in Personal connections.",
+          systemImage: "key.slash")
+      } else {
+        Label("Gateway access revoked", systemImage: "lock.slash")
+      }
+    }
+    Divider()
+    if access.recovery {
+      Text("Recover the interrupted settings change before starting the proxy.")
+      Button("Recover settings") { model.send(.recover) }
+    } else {
+      tools
+    }
+    if let origin = access.origin { personal(origin) }
+  }
+
+  @ViewBuilder var service: some View {
+    if !model.registered || model.unavailable {
+      setup
+    } else {
+      heading("Background service")
+      Text(
+        "The local proxy continues running when you quit the app. Stopping it interrupts requests. Tools stay pointed at this Mac until disconnected."
+      )
+      if access.awaitingBrowser {
+        Button("Cancel sign-in") { model.send(.cancel) }
+      }
+      if access.project != nil {
+        if let origin = access.origin {
+          Text(origin).textSelection(.enabled)
+          personal(origin)
+        }
+        if !access.revoked && !access.credentialMissing {
+          Button("Revoke gateway access…", role: .destructive) { decision = .revoke }
+        }
+        let connected = access.tools.filter(\.configured).map(\.id)
+        if !connected.isEmpty {
+          Button("Restore connected tools…") { decision = .restore(connected) }
+        }
+        if access.recovery { Button("Recover settings") { model.send(.recover) } }
+        Button("Remove local access…", role: .destructive) { decision = .forget }
+          .disabled(!connected.isEmpty || access.recovery)
+      }
+      Divider()
+      heading("Uninstall")
+      Text(
+        "Revoke the grant if you no longer need it. Restore each tool, remove local access, then remove the login item. Quit the app and move it to the Trash."
+      )
+      Button("Remove login item…", role: .destructive) { decision = .unregister }
+        .disabled(
+          !model.serviceKnown || !access.canUnregister)
+    }
+  }
+}
+
+func heading(_ text: String) -> some View {
+  Text(text).font(.title2.weight(.semibold)).accessibilityAddTraits(.isHeader)
+}

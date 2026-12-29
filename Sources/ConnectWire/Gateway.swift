@@ -107,6 +107,16 @@ private final class Trust: NSObject, URLSessionTaskDelegate {
     completionHandler:
       @escaping @Sendable (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
   ) {
+    Gateway.evaluate(challenge, anchor: anchor, completionHandler: completionHandler)
+  }
+}
+
+extension Gateway {
+  package static func evaluate(
+    _ challenge: URLAuthenticationChallenge, anchor: Data?,
+    completionHandler:
+      @escaping @Sendable (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+  ) {
     let space = challenge.protectionSpace
     guard challenge.previousFailureCount == 0,
       space.authenticationMethod == NSURLAuthenticationMethodServerTrust,

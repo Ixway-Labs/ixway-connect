@@ -24,28 +24,41 @@ stage_access() {
   source Packaging/swift-env.sh
   swift_environment "$scratch"
   local contents="$payload/Contents" plist=Packaging/ai.ixway.connect.service.plist
-  mkdir -p "$contents/Helpers" "$contents/Library/LaunchAgents" "$contents/Resources"
-  plutil -lint "$plist" Packaging/Service.entitlements
+  mkdir -p "$contents/MacOS" "$contents/Helpers" "$contents/Library/LaunchAgents" "$contents/Resources"
+  plutil -lint "$plist" Packaging/Service.entitlements Packaging/App.entitlements Packaging/Info.plist
+  cp Packaging/Info.plist "$contents/"
+  local version
+  version=$(cat VERSION)
+  [[ "$version" =~ ^[0-9]+[.][0-9]+[.][0-9]+$ ]]
+  plutil -replace CFBundleShortVersionString -string "$version" "$contents/Info.plist"
+  plutil -replace CFBundleVersion -string "$version" "$contents/Info.plist"
   cp "$plist" "$contents/Library/LaunchAgents/"
   cp VERSION LICENSE "$contents/Resources/"
+  link_swift ixway-connect-service ConnectService "$contents/Helpers/ixway-connect-service"
+  link_swift ixway-connect ConnectApp "$contents/MacOS/ixway-connect"
+  "$contents/Helpers/ixway-connect-service" --check
+}
+
+link_swift() {
+  local product="$1" module="$2" executable="$3"
   # SwiftPM adds development search paths even for release builds. Relink
   # the same objects for the system Swift runtime, without any LC_RPATH.
-  swift build --scratch-path "$scratch/swift" -j 3 -c release --product ixway-connect-service \
+  swift build --scratch-path "$scratch/swift" -j 3 -c release --product "$product" \
     -Xswiftc -warnings-as-errors -Xswiftc -debug-prefix-map -Xswiftc "$(pwd -P)=."
-  local list executable="$contents/Helpers/ixway-connect-service"
+  local list
   # Xcode's SwiftPM and Swift Build use different product layouts.
   list=$(find "$scratch/swift" -type f \
-    \( -path '*Release*/ixway-connect-service.LinkFileList' -o \
-       -path '*/release/ixway-connect-service.product/Objects.LinkFileList' \))
+    \( -path "*Release*/$product.LinkFileList" -o \
+       -path "*/release/$product.product/Objects.LinkFileList" \))
   [[ -f "$list" ]] || { echo "Expected one Swift Build link file" >&2; exit 1; }
   # Native SwiftPM namespaces the entry point and supplies a linker alias.
   local entry=()
   if [[ "$list" == */Objects.LinkFileList ]]; then
-    entry=(-Xlinker -alias -Xlinker _ConnectService_main -Xlinker _main)
+    entry=(-Xlinker -alias -Xlinker "_${module}_main" -Xlinker _main)
   fi
   swiftc -target arm64-apple-macosx14.0 -no-stdlib-rpath -no-toolchain-stdlib-rpath \
     -Xlinker -S ${entry[@]+"${entry[@]}"} -o "$executable" @"$list"
-  "$executable" --check
+
 }
 
 stage_worker() {
