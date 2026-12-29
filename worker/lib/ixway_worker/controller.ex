@@ -79,6 +79,11 @@ defmodule IxwayWorker.Controller do
   @spec public_key(t()) :: {:ok, binary()} | error()
   def public_key(worker), do: call(worker, :public_key)
 
+  @doc "Prove the pending channel key before installation without exporting it."
+  @spec certification(t(), binary(), binary()) :: {:ok, binary()} | error()
+  def certification(worker, challenge, digest),
+    do: call(worker, {:certification, challenge, digest})
+
   @doc "Install one matching short-lived operator certificate."
   @spec install(t(), binary()) :: {:ok, String.t()} | error()
   def install(worker, der), do: call(worker, {:install, der})
@@ -253,6 +258,9 @@ defmodule IxwayWorker.Controller do
   end
 
   defp dispatch(:public_key, state), do: reply(state, Channel.public_key(state.channel))
+
+  defp dispatch({:certification, challenge, digest}, %{installed: false, gate: nil} = state),
+    do: reply(state, Channel.certification(state.channel, challenge, digest))
 
   defp dispatch({:install, der}, state) do
     case Channel.install(state.channel, der) do
