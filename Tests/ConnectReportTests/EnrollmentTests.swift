@@ -28,11 +28,14 @@ func ownerPolicy(limit: Int64 = 3_000_000_000) throws -> OwnerPolicy {
 enum Reply: CaseIterable {
   case accepted, wrongInstance, wrongOrigin, expired, wrongHash, wrongLeaf, missingKey
   case pending, unknown, wrongBoot, escalation, float, boolean, extra, denied
+  case badOwner, badGeneration, badRuntime, changedBudget, addedField, oldEnrollment,
+    missingReceipt, nullBudget
 }
 
 actor Server: EnrollmentEndpoint {
   let key: TestKey
   let reply: Reply
+  let owner = UUID()
   var sent: [String] = []
   private let nonce = Data(repeating: 37, count: 32).base64url
   private var request: Document = [:]
@@ -73,7 +76,8 @@ actor Server: EnrollmentEndpoint {
           "challenge": nonce, "expires_at_ms": nowMS() + (reply == .expired ? -1 : 45_000),
         ])
       )
-    case "/v1/ixway/devices/proof":
+    case "/v1/ixway/devices/proof", "/v1/ixway/devices/approval":
+      let approved = path.hasSuffix("/approval")
       let proof = try CheckedJSON.object(try #require(body))
       #expect(proof.count == 3)
       #expect(proof["challenge"] as? String == nonce)
@@ -83,7 +87,8 @@ actor Server: EnrollmentEndpoint {
       while !base64.utf8.count.isMultiple(of: 4) { base64 += "=" }
       let signature = try P256.Signing.ECDSASignature(
         derRepresentation: #require(Data(base64Encoded: base64)))
-      let message = Data(("ixway.device-pair.v1\n" + nonce + "\n" + requestHash).utf8)
+      let purpose = approved ? "ixway.device-approval.v1" : "ixway.device-pair.v1"
+      let message = Data((purpose + "\n" + nonce + "\n" + requestHash).utf8)
       let pk = try P256.Signing.PublicKey(x963Representation: key.point)
       #expect(pk.isValidSignature(signature, for: message))
 
@@ -107,6 +112,21 @@ actor Server: EnrollmentEndpoint {
       ]
       if reply == .missingKey { response.removeValue(forKey: "public_key_sha256") }
       if reply == .extra { response["unexpected"] = true }
+      if approved {
+        var proposal = try #require(request["proposal"] as? Document)
+        if reply == .changedBudget { proposal["max_parallel"] = 2 }
+        if reply == .nullBudget { proposal["reserve_memory_bytes"] = NSNull() }
+        var envelope: Document = [
+          "schema_version": 1, "receipt": response, "proposal": proposal,
+          "owner_id": reply == .badOwner ? "invalid" : owner.wire,
+          "approved_at_ms": nowMS() - (reply == .oldEnrollment ? 31 * 86_400_000 : 100),
+          "runtime_id": reply == .badRuntime ? "other" : "ollama",
+          "policy_generation": reply == .badGeneration ? 2 : 1,
+        ]
+        if reply == .addedField { envelope["extra"] = true }
+        if reply == .missingReceipt { envelope["receipt"] = NSNull() }
+        return try (200, encode(envelope))
+      }
       return try (200, encode(response))
     default: throw EnrollmentError.denied
     }
@@ -143,6 +163,7 @@ func paired() async throws -> DeviceSession {
   await #expect(throws: EnrollmentError.awaitingApproval) { try await client.finish() }
   let session = try await client.finish()
   #expect(session.current)
+  #expect(session.approval == nil)
   #expect(session.binding == review.binding)
   #expect(session.bootID == client.bootID)
   #expect(session.fingerprint == review.fingerprint)
@@ -197,4 +218,36 @@ func noAutomaticReplayAfterSendingProof(_ reply: Reply) async throws {
   #expect(throws: GatewayError.invalidOrigin) {
     try Gateway(origin: "https://example.org", trustAnchor: Data())
   }
+}
+
+@Test func theDeviceCanCollectApprovedMetadataSeparatelyFromTheLink() async throws {
+  let (client, server) = try fixture(.pending)
+  _ = try await client.begin(.pair, consent: true)
+  await #expect(throws: EnrollmentError.awaitingApproval) { try await client.finishWithApproval() }
+  let session = try await client.finishWithApproval()
+  let approval = try #require(session.approval)
+  #expect(approval.ownerID == server.owner)
+  #expect(approval.runtimeID == "ollama")
+  #expect(approval.policyGeneration == session.enrollmentGeneration)
+  #expect(session.current)
+  #expect(!String(reflecting: approval).contains(server.owner.wire))
+  let wire = String(decoding: session.receipt, as: UTF8.self)
+  #expect(!wire.contains(server.owner.wire))
+  #expect(!wire.contains("proposal"))
+  #expect(await server.sent.last == "/v1/ixway/devices/approval")
+  _ = try await client.begin(.session, consent: true)
+  let renewed = try await client.finishWithApproval()
+  #expect(renewed.approval?.ownerID == approval.ownerID)
+}
+
+@Test(arguments: [
+  Reply.badOwner, .badGeneration, .badRuntime, .changedBudget, .addedField, .oldEnrollment,
+  .missingReceipt, .nullBudget, .wrongLeaf, .extra, .escalation, .unknown,
+])
+func approvalIsBoundToTheExactProposalAndReceipt(_ reply: Reply) async throws {
+  let (client, server) = try fixture(reply)
+  _ = try await client.begin(.pair, consent: true)
+  await #expect(throws: EnrollmentError.uncertain) { try await client.finishWithApproval() }
+  await #expect(throws: EnrollmentError.expired) { try await client.finish() }
+  #expect(await server.sent.count == 3)
 }

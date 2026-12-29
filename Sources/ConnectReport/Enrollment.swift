@@ -59,6 +59,17 @@ public struct EnrollmentReview: Sendable, CustomStringConvertible, CustomReflect
   public var customMirror: Mirror { Mirror(self, children: [:]) }
 }
 
+/// Owner metadata returned only to the device that proved the approved key.
+/// Keep this envelope local. It is never part of the link credential.
+public struct EnrollmentApproval: Sendable, CustomStringConvertible, CustomReflectable {
+  public let ownerID: UUID
+  public let approvedAtMS: Int64
+  public let policyGeneration: Int64
+  public let runtimeID: String
+  public var description: String { "EnrollmentApproval(redacted)" }
+  public var customMirror: Mirror { Mirror(self, children: [:]) }
+}
+
 /// A public receipt only authenticates a link with this short-lived TLS leaf.
 /// It grants no model, project or execution authority.
 public struct DeviceSession: Sendable {
@@ -71,6 +82,7 @@ public struct DeviceSession: Sendable {
   public let sessionGeneration: Int64
   public let policy: OwnerPolicy
   let deadline: Deadline
+  public fileprivate(set) var approval: EnrollmentApproval? = nil
 
   public var current: Bool { deadline.current() }
   public var expiresAtMS: Int64 { deadline.limit }
@@ -150,7 +162,8 @@ public actor Enrollment {
         throw EnrollmentError.invalidReply
       }
       return doc
-    case 409 where operation == "proof": throw EnrollmentError.awaitingApproval
+    case 409 where operation == "proof" || operation == "approval":
+      throw EnrollmentError.awaitingApproval
     case 401, 403, 404, 422: throw EnrollmentError.denied
     default: throw EnrollmentError.unavailable
     }
@@ -204,14 +217,29 @@ public actor Enrollment {
   /// A lost response may mean the gateway committed. Establish a new session
   /// with the same device key. Never replay a proof after an unknown outcome.
   public func finish() async throws -> DeviceSession {
+    try await finish(includeApproval: false)
+  }
+
+  /// Request the approved owner and resource proposal over the same verified
+  /// connection policy. The normal proof cannot authorize this response.
+  public func finishWithApproval() async throws -> DeviceSession {
+    try await finish(includeApproval: true)
+  }
+
+  private func finish(includeApproval: Bool) async throws -> DeviceSession {
     guard !busy, !stopped, let challenge = pending, challenge.deadline.current() else {
       throw EnrollmentError.expired
     }
     busy = true
     pending = nil
     defer { busy = false }
-    let signature = try key.prove(challenge.message)
-    let token = challenge.message.split(separator: 10)[1]
+    let parts = challenge.message.split(separator: 10)
+    let token = parts[1]
+    let message =
+      includeApproval
+      ? Data("ixway.device-approval.v1\n".utf8) + token + Data([10]) + parts[2]
+      : challenge.message
+    let signature = try key.prove(message)
     let proof = try encode([
       "schema_version": 1, "challenge": String(decoding: token, as: UTF8.self),
       "signature": signature.base64url,
@@ -219,6 +247,10 @@ public actor Enrollment {
     let start = ContinuousClock.now
     let time = nowMS()
     do {
+      if includeApproval {
+        let envelope = try await lookup("approval", body: proof)
+        return try approved(envelope, start, time)
+      }
       let receipt = try await lookup("proof", body: proof)
       return try session(receipt, start, time)
     } catch EnrollmentError.awaitingApproval {
@@ -227,6 +259,34 @@ public actor Enrollment {
     } catch EnrollmentError.denied { throw EnrollmentError.denied } catch {
       throw EnrollmentError.uncertain
     }
+  }
+
+  private func approved(_ envelope: Document, _ start: ContinuousClock.Instant, _ time: Int64)
+    throws -> DeviceSession
+  {
+    guard envelope.count == 7, integer(envelope["schema_version"]) == 1,
+      let receipt = envelope["receipt"] as? Document,
+      let proposal = envelope["proposal"] as? Document,
+      proposal.count == 5, proposal["platform"] as? String == "apple_silicon",
+      integer(proposal["max_parallel"]) == 1,
+      integer(proposal["memory_limit_bytes"]) == policy.memoryLimitBytes,
+      integer(proposal["reserve_memory_bytes"]) == policy.reserveMemoryBytes,
+      integer(proposal["storage_limit_bytes"]) == policy.storageLimitBytes,
+      let raw = envelope["owner_id"] as? String, let owner = UUID(uuidString: raw),
+      owner.wire == raw,
+      let approvedAt = integer(envelope["approved_at_ms"]), approvedAt > 0, approvedAt <= nowMS(),
+      let generation = integer(envelope["policy_generation"]),
+      let runtime = envelope["runtime_id"] as? String, runtime == "ollama"
+    else { throw EnrollmentError.invalidReply }
+    var result = try session(receipt, start, time)
+    guard generation == result.enrollmentGeneration,
+      result.expiresAtMS - approvedAt <= 30 * 86_400_000
+    else {
+      throw EnrollmentError.invalidReply
+    }
+    result.approval = EnrollmentApproval(
+      ownerID: owner, approvedAtMS: approvedAt, policyGeneration: generation, runtimeID: runtime)
+    return result
   }
 
   private func session(_ doc: Document, _ start: ContinuousClock.Instant, _ wall: Int64) throws

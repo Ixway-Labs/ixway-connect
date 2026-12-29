@@ -7,13 +7,21 @@ struct Sharing: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 14) {
       heading("Share this Mac")
-      Label("Sharing is off", systemImage: "pause.circle").font(.headline)
+      Label("Access app · Preview only", systemImage: "desktopcomputer").font(.headline)
       Text(
         "You can use your tools without contributing hardware. This access build cannot accept inference work."
       )
       Text(
         "A worker would need separate consent, a paired device and a reviewed deployment. Only an operator can grant a project access."
       )
+      GroupBox {
+        VStack(alignment: .leading, spacing: 6) {
+          Text("Optional device controls").font(.headline)
+          Text(
+            "If your operator provides a verified Ixway Connect Device app, open it separately to review limits, pair, pause or stop. This access app cannot see its status."
+          )
+        }.padding(6).frame(maxWidth: .infinity, alignment: .leading)
+      }
       Divider()
       Text("Local preview").font(.headline)
       Text(
@@ -28,7 +36,7 @@ struct Sharing: View {
           self.error = true
         }
       }
-      if error { Text("Unable to read a fresh inventory. Sharing remains off.") }
+      if error { Text("Unable to read a fresh inventory. This access app cannot offer work.") }
       if let disclosure {
         if let resource = disclosure.inventory.resources.first {
           LabeledContent("Memory", value: bytes(resource.memoryBytes))
