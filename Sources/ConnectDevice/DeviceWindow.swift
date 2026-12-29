@@ -208,7 +208,7 @@ struct DeviceWindow: View {
       VStack(alignment: .leading, spacing: 9) {
         Text("Saved device registration").font(.headline)
         if let fingerprint = model.fingerprint {
-          ValueBlock(title: "Key fingerprint · SHA-256", text: fingerprint)
+          FingerprintBlock(title: "Key fingerprint · SHA-256", digest: fingerprint)
         }
         Text(
           "Use the same limits to reconnect. To change the gateway or policy, revoke this enrollment first."
@@ -250,7 +250,7 @@ struct DeviceWindow: View {
         "Review the existing enrollment before renewing. A new session replaces the previous worker connection."
       )
     }
-    ValueBlock(title: "Enrollment key · SHA-256", text: review.fingerprint)
+    FingerprintBlock(title: "Enrollment key · SHA-256", digest: review.fingerprint)
     Text("Request expires \(expiry(review.expiresAtMS)).")
     Limits(policy: review.policy)
     Link("Review this Mac in browser", destination: review.browserURL)
@@ -381,5 +381,52 @@ struct DeviceWindow: View {
   private func expiry(_ ms: Int64) -> String {
     Date(timeIntervalSince1970: Double(ms) / 1000)
       .formatted(.dateTime.year().month().day().hour().minute().second().timeZone())
+  }
+}
+
+/// Wrap the selectable digest only at character boundaries. A text view
+/// treating hexadecimal as prose may draw a discretionary hyphen.
+struct FingerprintBlock: View {
+  let title: String
+  let digest: String
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 4) {
+      Text(title).font(.callout).foregroundStyle(.secondary)
+      DigestText(value: digest)
+        .fixedSize(horizontal: false, vertical: true)
+        .privacySensitive()
+        .accessibilityLabel(title)
+        .accessibilityValue(digest.map(String.init).joined(separator: " "))
+    }
+    .frame(maxWidth: .infinity, alignment: .leading)
+  }
+
+  private struct DigestText: NSViewRepresentable {
+    let value: String
+
+    func makeNSView(context: Context) -> NSTextField {
+      let field = NSTextField(wrappingLabelWithString: "")
+      field.isSelectable = true
+      field.font = .monospacedSystemFont(
+        ofSize: NSFont.preferredFont(forTextStyle: .callout).pointSize, weight: .regular)
+      field.lineBreakMode = .byCharWrapping
+      field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+      return field
+    }
+
+    func updateNSView(_ field: NSTextField, context: Context) {
+      if field.stringValue != value { field.stringValue = value }
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView field: NSTextField, context: Context)
+      -> CGSize?
+    {
+      guard let width = proposal.width, width.isFinite, width > 0, let cell = field.cell else {
+        return nil
+      }
+      let bounds = NSRect(x: 0, y: 0, width: width, height: CGFloat.greatestFiniteMagnitude)
+      return CGSize(width: width, height: ceil(cell.cellSize(forBounds: bounds).height))
+    }
   }
 }
