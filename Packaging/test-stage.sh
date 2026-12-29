@@ -51,6 +51,8 @@ if [[ $# == 2 ]]; then
     ERL_LIBS=/invalid RELEASE_DISTRIBUTION=name "$launcher" --check
   reject 64 "$launcher" --eval
   reject 64 "$launcher" --run extra
+  reject 64 "$launcher" --control extra
+  python3 -I "$here/test-control.py" "$launcher"
   echo '../bad 0.1.0' > "$worker/releases/start_erl.data"
   reject 65 "$launcher" --check
 fi

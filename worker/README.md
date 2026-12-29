@@ -4,6 +4,25 @@
 
 The application starts an empty supervisor. It opens no listener and creates no identity, engine, ledger or connection. Distribution must be disabled. Personal access does not require the worker. Only trusted code in the local coordinator can opt in to this controller.
 
+## Device commissioning
+
+The installed device app can start one child with `bin/ixway-worker --control`.
+It uses inherited anonymous pipes and serializes one request and reply at a
+time. Version 1 uses a four-byte big-endian length followed by a closed JSON
+object of at most 65,536 bytes. Do not send a credential, file path, shell
+command or personal request. The worker creates an ephemeral channel key.
+It accepts only a matching short-lived certificate and enrollment receipt.
+The default build reports `runtime: false`. It can commission an identity
+and acknowledge a pause or drain. It cannot bind a runtime, announce
+availability or accept assignments.
+
+The session has five minutes to enroll. Once enrolled, it ends at the
+receipt deadline or earlier on local withdrawal or loss of the parent.
+A malformed frame or denied operation retires the child. A replacement
+needs fresh proof. Retirement never resolves an execution hold.
+Run `Packaging/test-stage.sh ACCESS WORKER` with Python 3 to check this
+contract on unsigned development components.
+
 ## One physical owner
 
 Provision one private directory for the Mac with `IxwayWorker.Journal.initialize/1` at first enrollment. Persist an independent durable witness of the resulting checkpoint. Keep the same directory across restarts, sessions, credentials, aliases, upgrades and rollback. Never bootstrap over lost state. A missing witness, diverging head or unresolved writer marker requires offline recovery.

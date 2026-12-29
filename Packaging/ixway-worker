@@ -8,8 +8,9 @@ unset CDPATH
 [ "$#" = 1 ] || exit 64
 case "$1" in
   --run) set -- ;;
+  --control) set -- -s Elixir.IxwayWorker.Control run ;;
   --check) set -- -s Elixir.IxwayWorker.Application check -s init stop ;;
-  *) echo "Usage: ixway-worker --check | --run" >&2; exit 64 ;;
+  *) echo "Usage: ixway-worker --check | --run | --control" >&2; exit 64 ;;
 esac
 
 cd "$(dirname "$0")/.."
