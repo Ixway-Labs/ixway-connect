@@ -4,7 +4,9 @@
 Anyone who controls the machine running a turn could see that turn's input.
 The standalone source build offers an offline preview. Pairing needs a
 separately verified, signed device app with an approved gateway and worker
-adapter. There is no supported installer or qualified worker yet.
+adapter. A configured build can pair and submit inventory only. It cannot
+offer inference, bind a deployment or start an engine. There is no supported
+installer or qualified worker yet.
 
 ## Decide what to share
 
@@ -20,7 +22,8 @@ It cannot control or display the state of a separately running device app.
    storage ceiling and the space to keep free. One MiB is 1,048,576 bytes.
    Limits are advisory for an attached runtime. The app requests one shared
    slot and never installs an engine or downloads a model.
-3. To offer idle time, select a daily UTC window. The start hour is included
+3. To preview an idle policy, select a daily UTC window. This does not
+   enable inference in this build. The start hour is included
    and the end hour is excluded. Your Mac must be awake, on AC power, idle
    for at least ten minutes and free of personal work, pressure and thermal
    warnings. Missing required readings close admission. The app allows sleep.
@@ -38,7 +41,8 @@ It cannot control or display the state of a separately running device app.
    gateway. For online issuance the worker proves its separate public key.
    The approved issuer receives that public key and a temporary name.
    Publishing inventory adds the schedule. The free disk rule stays local.
-   Choose **Request pairing code** only if these match your intent.
+   Choose **Request pairing code** only if these match your intent. This
+   starts a separate local worker for enrollment. No engine starts.
 2. Open **Review this Mac in browser**. Verify the gateway, signed-in owner,
    code, key fingerprint and resource proposal. Reject discrepancies in the
    browser and choose **Stop** in the app. An operator must also approve the
@@ -47,20 +51,23 @@ It cannot control or display the state of a separately running device app.
    boot, installation and approval identifiers and measured capacity. Input
    events stay local. Refresh after 15 seconds. Only **Publish reviewed
    inventory** releases this report and permits updates for this session.
-   Work remains paused. While waiting for operator review, **Send fresh
-   inventory** updates capacity without offering work.
-4. An operator separately checks the deployment, evidence and project access.
-   Inspect the selected deployment and exact revision. Under an idle policy,
-   choose **Offer when idle** to request a fresh local check. Each attempt
-   still requires independent authorization. A current device session alone
-   grants inventory submission and access to approved desired state.
+   Wait for **Gateway confirmed inventory** and check the sequence number.
+   A pending report has no confirmed receipt. While waiting for operator
+   review, **Send fresh inventory** updates capacity under that same consent.
+   The gateway verifies a separate device signature for each fresh report.
+4. Reports expire within 30 seconds. Ask your operator to check the current
+   inventory in **Gateway → Providers & Models → Add inference device**.
+   A desired deployment in a response gives no permission to run it. This
+   worker stays paused even after a successful review.
 
 ## Pause, withdraw and recover
 
 - **Pause** (Shift–Command–P) closes new admissions. **Drain** refuses new
-  work while an existing attempt may finish. Keep the session open so the
-  worker can reconcile outstanding work. After a drain, choose **Pause**
-  before offering again.
+  work while existing work may finish. During a pending publication, either
+  control closes the session and cancels the upload. If inventory may have
+  arrived, check with your operator before requesting another session.
+  The app never resends an uncertain report. If the report was refused,
+  check gateway access and your enrollment before reconnecting.
 - **Stop** (Escape), closing the window or quitting withdraws this session.
   Stop cannot prove a running attempt ended. Check uncertain attempts with
   the operator by attempt ID. Preserve the worker journal and outstanding
@@ -92,13 +99,29 @@ a device-only, nonsynchronized Data Protection Keychain item accessible
 while unlocked. The worker uses a separate, short-lived serving key. Keep
 software signing, gateway trust, enrollment and worker issuance separate.
 
-A reviewed integration supplies `DeviceTrust` and `DeviceLink` together in
-`Sources/ConnectDevice/Composition.swift`. The adapter must verify the owner
-for the exact authenticated receipt, enforce expiry and revocation, close
-new work immediately on withdrawal and reconcile outstanding attempts before
-resume. Require a current local decision at reservation and engine handoff.
-No personal proxy credentials, arbitrary endpoint settings, browser-provided
-trust roots or general-purpose command channel belong in this interface.
+The checked-in `approvedSite` in `Sources/ConnectDevice/Composition.swift`
+is empty. An independently reviewed release can compile an `InstalledSite`
+with the exact HTTPS origin and installation ID, separate HTTPS and channel
+roots, channel server name, leaf digest, canonical IP and port, and approved
+worker version, whole-tree digest and signing team. Use public certificates
+in unpadded base64url DER and lowercase hexadecimal SHA-256 digests.
+These values cannot come from user settings, links, environment variables
+or the worker. Keep signing keys and deployment-specific profiles outside
+the source tree.
+
+The device app verifies its signing identity and the complete protected
+worker installation before launch. The private pipe accepts the enrollment
+protocol only. The gateway authenticates both keys and both approvals before
+issuing a certificate. The device app verifies the certificate, checks the
+worker's installation receipt and accepts only the matching device session.
+The worker receives no personal credentials, owner account or inventory.
+The app sends inventory directly to the approved gateway over HTTPS.
+
+The app checks the worker every two seconds. A closed connection, an expired
+receipt or six seconds without a current status closes local authority.
+Local status alone cannot detect a remote revocation. The gateway checks
+authority on each inventory exchange. A refusal closes the session. No
+operator approval, inventory response or local status can launch a runtime.
 
 Run `Packaging/test-swift.sh --filter ConnectDeviceTests` in an isolated test
 environment. The tests use synthetic measurements, ephemeral signing keys

@@ -100,6 +100,9 @@ public enum DeviceProblem: Equatable, Sendable {
   public private(set) var busy = false
   public private(set) var problem: DeviceProblem?
   public var configured: Bool { trust != nil && link != nil }
+  package var inventoryDelivery: InstalledInventoryStatus? {
+    (link as? InstalledDeviceLink)?.delivery
+  }
   public var registered: Bool { record != nil }
   public var savedBudget: DeviceBudget? { record?.budget }
   public var savedOrigin: String? { record?.origin }
@@ -341,7 +344,7 @@ public enum DeviceProblem: Equatable, Sendable {
   /// A new inventory report under the same consent, while waiting for
   /// deployment review. It cannot include a positive availability verdict.
   public func sendFreshInventory() {
-    guard !busy, let handoff, inventory == nil, let token = attempt,
+    guard !busy, inventoryDelivery != .pending, let handoff, inventory == nil, let token = attempt,
       !handoff.deploymentBound, handoff.state == .paused
     else { return }
     do {

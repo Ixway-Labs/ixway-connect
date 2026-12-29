@@ -22,13 +22,16 @@ struct DeviceWindow: View {
       ScrollViewReader { scroll in
         ScrollView {
           VStack(alignment: .leading, spacing: 16) {
-            if let problem = model.problem {
+            if let problem = presentedProblem {
               Label(problem.guidance, systemImage: "exclamationmark.triangle")
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(12).background(
                   Color.orange.opacity(0.14), in: RoundedRectangle(cornerRadius: 10)
                 )
                 .id("warning")
+            }
+            if let delivery = model.inventoryDelivery {
+              inventoryDelivery(delivery)
             }
             if let handoff = model.handoff {
               session(handoff)
@@ -44,13 +47,17 @@ struct DeviceWindow: View {
           .padding(20)
           .id("top")
         }
-        .onChange(of: model.problem) { _, issue in if issue != nil { scroll.scrollTo("warning") } }
+        .onChange(of: presentedProblem) { _, issue in if issue != nil { scroll.scrollTo("warning") }
+        }
         .onChange(of: model.active) { _, _ in
           consent = false
           inventoryConsent = false
           scroll.scrollTo("top", anchor: .top)
         }
         .onChange(of: model.handoff != nil) { _, _ in scroll.scrollTo("top", anchor: .top) }
+        .onChange(of: model.inventoryDelivery) { _, delivery in
+          if delivery == .pending { scroll.scrollTo("top", anchor: .top) }
+        }
       }
     }
     .task(id: model.active) {
@@ -75,6 +82,15 @@ struct DeviceWindow: View {
         "This deletes the local key and registration. The gateway enrollment and any outstanding work are separate. Pairing again will need fresh approval."
       )
     }
+  }
+
+  private var presentedProblem: DeviceProblem? {
+    if model.problem == .expired,
+      model.inventoryDelivery == .uncertain || model.inventoryDelivery == .refused
+    {
+      return nil
+    }
+    return model.problem
   }
 
   private var header: some View {
@@ -283,6 +299,45 @@ struct DeviceWindow: View {
     .foregroundStyle(.secondary)
   }
 
+  @ViewBuilder private func inventoryDelivery(_ delivery: InstalledInventoryStatus) -> some View {
+    switch delivery {
+    case .local:
+      Label(
+        "Enrollment and inventory only. This worker cannot run inference.",
+        systemImage: "info.circle")
+    case .pending:
+      HStack {
+        ProgressView().controlSize(.small)
+        Text("Sending inventory. Waiting for the gateway to confirm receipt.")
+      }
+      Text("Pause, Drain or Stop will close this session while a report is pending.")
+        .foregroundStyle(.secondary)
+    case .acknowledged(let sequence):
+      Label(
+        "Gateway confirmed inventory \(sequence). Inference remains disabled.",
+        systemImage: "checkmark.circle")
+    case .expired:
+      Label(
+        "The last inventory expired. Send a new report when your operator is ready.",
+        systemImage: "clock")
+    case .refused:
+      deliveryWarning(
+        "Session closed. Inventory was not confirmed. Check the gateway, enrollment and device key before requesting a new session."
+      )
+    case .uncertain:
+      deliveryWarning(
+        "Session closed. Inventory may have arrived. Check with your operator before requesting a new session. This report will not be resent."
+      )
+    }
+  }
+
+  private func deliveryWarning(_ message: String) -> some View {
+    Label(message, systemImage: "exclamationmark.triangle")
+      .frame(maxWidth: .infinity, alignment: .leading)
+      .padding(12)
+      .background(Color.orange.opacity(0.14), in: RoundedRectangle(cornerRadius: 10))
+  }
+
   @ViewBuilder private func activity(_ handoff: DeviceHandoff) -> some View {
     if let name = handoff.deploymentID, let identity = handoff.reviewedIdentity {
       ValueBlock(title: "Reviewed deployment", text: name)
@@ -292,10 +347,17 @@ struct DeviceWindow: View {
       }
     }
     if !handoff.deploymentBound {
-      Text("Waiting for operator review in Gateway → Providers & Models → Add inference device.")
+      if model.inventoryDelivery == nil {
+        Text("Waiting for operator review in Gateway → Providers & Models → Add inference device.")
+      } else {
+        Text(
+          "Your operator can review confirmed inventory in Gateway → Providers & Models → Add inference device."
+        )
+      }
       if handoff.state == .paused {
         Text("Reports expire. Send an updated inventory when your operator is ready.")
         Button("Send fresh inventory") { model.sendFreshInventory() }
+          .disabled(model.inventoryDelivery == .pending)
       }
     } else if handoff.state == .draining {
       Text(
