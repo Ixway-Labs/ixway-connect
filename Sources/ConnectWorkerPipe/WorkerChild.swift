@@ -85,8 +85,11 @@ struct WorkerChild: Sendable {
       posix_spawnattr_setflags(&attributes, flags) == 0
     else { throw WorkerPipeError.unavailable }
 
-    var args = [executable, "--control"].map { strdup($0) }
-    var env = ["PATH=/usr/bin:/bin", "LANG=C", "HOME=" + home].map { strdup($0) }
+    func duplicate(_ value: String) -> UnsafeMutablePointer<CChar>? {
+      value.withCString { pointer in Darwin.strdup(pointer) }
+    }
+    var args = [executable, "--control"].map(duplicate)
+    var env = ["PATH=/usr/bin:/bin", "LANG=C", "HOME=" + home].map(duplicate)
     defer {
       for item in args { free(item) }
       for item in env { free(item) }
