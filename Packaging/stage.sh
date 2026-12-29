@@ -112,6 +112,9 @@ stage_worker() {
     {:ok, ^fingerprint} = :beam_lib.md5(cleaned)
     File.write!(path, cleaned)
   ' "$payload"/lib/elixir-*/ebin/elixir_parser.beam
+  source Packaging/swift-env.sh
+  swift_environment "$scratch"
+  link_swift ixway-connect-attachment ConnectAttachment "$payload/bin/ixway-connect-attachment"
   cp Packaging/ixway-worker "$payload/bin/"
   cp LICENSE "$payload/"
   cp -R Packaging/Notices "$payload/"
