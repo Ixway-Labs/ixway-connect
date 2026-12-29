@@ -13,7 +13,11 @@ defmodule IxwayWorker.Application do
     if Node.alive?() or Node.get_cookie() != :nocookie do
       {:error, :distribution_forbidden}
     else
-      Supervisor.start_link([], strategy: :one_for_one, name: IxwayWorker.Supervisor)
+      DynamicSupervisor.start_link(
+        strategy: :one_for_one,
+        max_children: 1,
+        name: IxwayWorker.Supervisor
+      )
     end
   end
 
