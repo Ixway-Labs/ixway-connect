@@ -116,6 +116,7 @@ public struct ReportBundle: Sendable {
   public let availability: Data?
   public let reason: AvailabilityReason
   public let sequence: Int64
+  let source: InventoryPreview
   // Historical information only. Never supply a cached observation to the worker.
   var reportedAvailable: Bool { availability != nil && reason == .idle }
 }
@@ -267,6 +268,6 @@ public final class DeviceReports {
     }
     return try ReportBundle(
       inventory: encode(inventory), resourcePolicy: policy.document,
-      availability: report, reason: reason, sequence: sequence)
+      availability: report, reason: reason, sequence: sequence, source: sample.inventory)
   }
 }

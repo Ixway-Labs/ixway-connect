@@ -5,6 +5,7 @@ let package = Package(
   name: "IxwayConnect",
   platforms: [.macOS(.v14)],
   products: [
+    .library(name: "ConnectWorkerPipe", targets: ["ConnectWorkerPipe"]),
     .executable(name: "ixway-connect-device", targets: ["ConnectDevice"]),
     .library(name: "ConnectDeviceControl", targets: ["ConnectDeviceControl"]),
     .executable(name: "ixway-connect-release", targets: ["ConnectRelease"]),
@@ -16,9 +17,12 @@ let package = Package(
     .executable(name: "ixway-connect-service", targets: ["ConnectService"]),
   ],
   targets: [
+    .target(name: "ConnectWorkerPipe", dependencies: ["ConnectWire"]),
+    .testTarget(
+      name: "ConnectWorkerPipeTests", dependencies: ["ConnectWorkerPipe", "ConnectWire"]),
     .target(
       name: "ConnectDeviceControl",
-      dependencies: ["ConnectPreview", "ConnectReport", "ConnectWire"]),
+      dependencies: ["ConnectPreview", "ConnectReport", "ConnectWire", "ConnectWorkerPipe"]),
     .executableTarget(
       name: "ConnectDevice",
       dependencies: ["ConnectDeviceControl", "ConnectReport", "ConnectPreview"]),
