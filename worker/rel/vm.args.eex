@@ -1,0 +1,5 @@
+-start_epmd false
+-dist_listen false
++S 2:2
++SDcpu 1
++SDio 2

@@ -26,3 +26,89 @@ data out of source control and issue reports.
 Connect has its own version and release process. A release custodian must verify
 the source pair, compatibility tests, dependency inventory, signatures,
 notarization and rollback policy before a build is eligible for distribution.
+
+### Native access service
+
+The experimental service targets Apple Silicon and macOS 14 or later.
+Use the Swift 6.4.2 Apple toolchain with Swift Build. Run from the repository
+root as an ordinary user. Each staging command requires a fresh output path.
+
+```sh
+mkdir -p dist
+Packaging/test-swift.sh
+Packaging/stage.sh access dist/access
+Packaging/test-stage.sh dist/access
+```
+
+The service can build and run its local channel check without Elixir,
+a model runtime, gateway access or a sharing grant. The test wrapper uses
+Swift Testing. If Command Line Tools has a stale private manifest interface,
+the wrapper selects the current public interface in temporary storage.
+
+Staging lays out the helper under `Contents/Helpers` and its per-user
+LaunchAgent under `Contents/Library/LaunchAgents` for a future signed
+`Ixway Connect.app`. It does not install or register anything. The local
+check performs an anonymous XPC round trip. The service shell currently
+reports stopped until an access proxy supplies its state.
+
+- The containing app calls `ServiceAgent` for status, explicit registration
+  and removal through [SMAppService](https://developer.apple.com/documentation/servicemanagement/smappservice).
+  Show approval requirements to the user. Never install a system daemon.
+- `ServiceClient.status()` reads version 1 health off the UI thread.
+  The named channel checks the effective user and
+  [code signing requirements](https://developer.apple.com/documentation/foundation/nsxpclistener/setconnectioncodesigningrequirement%28_%3A%29)
+  in both directions. The app and service identifiers are
+  `ai.ixway.connect` and `ai.ixway.connect.service` on the same team.
+  This interface cannot send arbitrary commands or exchange credentials.
+- The helper uses the [Data Protection Keychain](https://developer.apple.com/documentation/security/ksecusedataprotectionkeychain).
+  Assign a new local UUID for each origin, project and user binding.
+  The renewable personal secret stays in a service-only group, on this device.
+  The worker must never receive this entitlement. The helper entitlement
+  template requires the approved team and matching provisioning profile.
+  An unsigned build refuses to serve. Tests use in-memory Keychain responses.
+
+Stopping the service, revoking a grant and restoring a tool configuration
+are separate actions. Before removing the app, stop new work, preserve
+unresolved attempts, restore owned settings, handle outstanding grants
+and unregister the per-user agent. Closing the UI alone must not revoke
+the user's access. The real signed lifecycle remains unqualified.
+
+### Optional inference worker
+
+Build this component only for an explicit opt-in experiment. The development
+toolchain uses Elixir 1.20.5, Erlang/OTP 29.2.1, Hex and rebar3. The worker
+uses Tether at a pinned revision. See its [dependency notices](Packaging/Notices/README.md).
+For packaging, put the source archives for
+[OTP 29.2.1](https://github.com/erlang/otp/releases/download/OTP-29.2.1/otp_src_29.2.1.tar.gz)
+and [OpenSSL 4.1.1](https://github.com/openssl/openssl/releases/download/openssl-4.1.1/openssl-4.1.1.tar.gz)
+in a dedicated directory. Set `ARCHIVES` to that directory.
+The runtime builder verifies pinned SHA-256 digests and builds a private
+interpreter with static libcrypto, without JIT or a system installation.
+
+```sh
+(cd worker && mix deps.get --check-locked && mix test --warnings-as-errors ../Packaging/worker_test.exs)
+otp=$(Packaging/build-runtime.sh "$ARCHIVES")
+Packaging/stage.sh worker dist/worker "$otp"
+Packaging/test-stage.sh dist/access dist/worker
+```
+
+The worker stages independently of the access service. Running both
+checks together needs both output trees. Keep the runtime build directory
+printed by the builder until review is complete, then remove just that
+temporary directory. Never distribute raw Mix output. It includes development
+commands and release files excluded from the staged payload.
+
+The staged launcher accepts only `--check` and `--run`. It clears the inherited
+environment and uses a separate home under the user's Application Support
+directory. The worker starts with Erlang distribution disabled, no listening
+endpoint, no device identity and no permission to accept a turn. Its local
+check loads the crypto module and Tether without connecting to a gateway.
+The service does not start the worker. Pairing, sharing consent and project
+authorization are independent requirements.
+
+`Packaging/audit.sh` inventories all staged native code, rejects development
+paths, links and non-system dynamic libraries, and checks architecture and
+deployment target. Recheck these results with the signed build on a clean
+Mac. Before any release, verify actual tool routing, isolation, idle cost,
+updates and rollback. Keep admission closed on an incompatible build.
+Preserve unresolved attempts and credentials across an approved rollback.

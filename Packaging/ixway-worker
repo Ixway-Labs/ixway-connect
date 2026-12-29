@@ -1,0 +1,33 @@
+#!/bin/sh
+# Only the installed application starts the worker after local opt-in.
+set -eu
+umask 077
+export PATH=/usr/bin:/bin
+unset CDPATH
+[ "$(id -u)" != 0 ] || exit 77
+[ "$#" = 1 ] || exit 64
+case "$1" in
+  --run) set -- ;;
+  --check) set -- -s Elixir.IxwayWorker.Application check -s init stop ;;
+  *) echo "Usage: ixway-worker --check | --run" >&2; exit 64 ;;
+esac
+
+cd "$(dirname "$0")/.."
+root=$(pwd -P)
+# The Mix release file has no trailing newline.
+IFS=" " read -r erts version extra <<VERSIONS
+$(cat releases/start_erl.data)
+VERSIONS
+case "$erts:$version" in
+  :*|*:|*[!0-9.:]*|*..*) exit 65 ;;
+esac
+[ -z "$extra" ] || exit 65
+bindir="$root/erts-$erts/bin"
+release="$root/releases/$version"
+exec /usr/bin/env -i PATH=/usr/bin:/bin LANG=en_US.UTF-8 \
+  HOME="$HOME/Library/Application Support/Ixway Connect/Worker" \
+  ERL_CRASH_DUMP=/dev/null EMU=beam PROGNAME=ixway-worker \
+  ROOTDIR="$root" BINDIR="$bindir" "$bindir/erlexec" \
+  -boot "$release/start" -boot_var RELEASE_LIB "$root/lib" \
+  -config "$release/sys" -args_file "$release/vm.args" \
+  -mode embedded -noshell -noinput "$@"

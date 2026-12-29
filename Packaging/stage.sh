@@ -1,0 +1,102 @@
+#!/bin/bash
+# Stage one development component. Never install, register or sign it.
+set -euo pipefail
+umask 077
+
+usage() {
+  echo "Usage: Packaging/stage.sh access OUT | worker OUT OTP_ROOT" >&2
+  exit 64
+}
+[[ $(uname -sm) == "Darwin arm64" && $EUID != 0 ]] || usage
+[[ $# == 2 && "$1" == access || $# == 3 && "$1" == worker ]] || usage
+output="$2"
+[[ ! -e "$output" && ! -L "$output" ]] || { echo "Output already exists" >&2; exit 73; }
+parent=$(cd "$(dirname "$output")" && pwd -P)
+output="$parent/$(basename "$output")"
+scratch=$(mktemp -d "$parent/.stage.XXXXXXXX")
+trap 'rm -rf "$scratch"' EXIT
+payload="$scratch/payload"
+mkdir "$payload"
+if [[ "$1" == worker ]]; then otp=$(cd "$3" && pwd -P); fi
+cd "$(dirname "$0")/.."
+
+stage_access() {
+  source Packaging/swift-env.sh
+  swift_environment "$scratch"
+  local contents="$payload/Contents" plist=Packaging/ai.ixway.connect.service.plist
+  mkdir -p "$contents/Helpers" "$contents/Library/LaunchAgents" "$contents/Resources"
+  plutil -lint "$plist" Packaging/Service.entitlements
+  cp "$plist" "$contents/Library/LaunchAgents/"
+  cp VERSION LICENSE "$contents/Resources/"
+  # SwiftPM adds development search paths even for release builds. Relink
+  # the same objects for the system Swift runtime, without any LC_RPATH.
+  swift build --scratch-path "$scratch/swift" -j 3 -c release --product ixway-connect-service \
+    -Xswiftc -warnings-as-errors -Xswiftc -debug-prefix-map -Xswiftc "$(pwd -P)=."
+  local list executable="$contents/Helpers/ixway-connect-service"
+  list=$(find "$scratch/swift" -path '*Release*/ixway-connect-service.LinkFileList' -type f)
+  [[ -f "$list" ]] || { echo "Expected one Swift Build link file" >&2; exit 1; }
+  swiftc -target arm64-apple-macosx14.0 -no-stdlib-rpath -no-toolchain-stdlib-rpath \
+    -Xlinker -S -o "$executable" @"$list"
+  "$executable" --check
+}
+
+stage_worker() {
+  local release="$scratch/mix-release" erts version
+  export PATH="$otp/bin:$PATH" MIX_ENV=prod MIX_BUILD_PATH="$scratch/build"
+  export ERL_COMPILER_OPTIONS=deterministic
+  unset ERL_LIBS ERL_AFLAGS ERL_FLAGS ERL_ZFLAGS ELIXIR_ERL_OPTIONS
+  [[ -x "$otp/bin/erl" ]]
+  elixir -e '
+    "1.20.5" = System.version()
+    :emu = :erlang.system_info(:emu_flavor)
+    version = Path.join([:code.root_dir(), "releases", System.otp_release(), "OTP_VERSION"])
+    "29.2.1" = File.read!(version) |> String.trim()
+    [{~s(OpenSSL), _, "OpenSSL 4.1.1 " <> _}] = :crypto.info_lib()
+  '
+  (
+    cd worker
+    [[ $(git -C deps/tether rev-parse HEAD) == ce6148566fb55f2ea044ab97eb9e588b6dcf048e ]]
+    [[ -z $(git -C deps/tether status --porcelain) ]]
+    cmp deps/tether/LICENSE ../Packaging/Notices/Tether.LICENSE
+    mix compile --warnings-as-errors
+    mix release --path "$release"
+  )
+
+  read -r erts version < <(cat "$release/releases/start_erl.data"; echo)
+  [[ "$version" == "$(cat VERSION)" && "$erts" =~ ^[0-9.]+$ ]]
+  local runtime="erts-$erts/bin" metadata="releases/$version"
+  mkdir -p "$payload/bin" "$payload/$runtime" "$payload/$metadata" "$payload/lib"
+  cp "$release/$runtime"/{beam.smp,erlexec,erl_child_setup,inet_gethost} "$payload/$runtime/"
+  cp "$release/releases/start_erl.data" "$payload/releases/"
+  cp -R "$release/$metadata"/{start.boot,sys.config,vm.args,consolidated} "$payload/$metadata/"
+  # Explicit allowlist avoids shipping Mix's remote shell, release cookie,
+  # epmd, evaluation entrypoints, source headers or test crypto engine.
+  for library in "$release"/lib/*; do
+    mkdir "$payload/lib/$(basename "$library")"
+    cp -R "$library/ebin" "$payload/lib/$(basename "$library")/"
+  done
+  for nif in "$release"/lib/{crypto-*/priv/lib/crypto.so,asn1-*/priv/lib/asn1rt_nif.so}; do
+    local relative=${nif#"$release/"}
+    mkdir -p "$payload/$(dirname "$relative")"
+    cp "$nif" "$payload/$relative"
+  done
+  # The packaged parser can include an absolute build path in debug line
+  # information. Drop that chunk only and check the executable is identical.
+  elixir -e '
+    [path] = System.argv()
+    original = File.read!(path)
+    {:ok, _, chunks} = :beam_lib.all_chunks(original)
+    {:ok, cleaned} = :beam_lib.build_module(List.keydelete(chunks, ~c"Line", 0))
+    {:ok, fingerprint} = :beam_lib.md5(original)
+    {:ok, ^fingerprint} = :beam_lib.md5(cleaned)
+    File.write!(path, cleaned)
+  ' "$payload"/lib/elixir-*/ebin/elixir_parser.beam
+  cp Packaging/ixway-worker "$payload/bin/"
+  cp LICENSE "$payload/"
+  cp -R Packaging/Notices "$payload/"
+  "$payload/bin/ixway-worker" --check
+}
+
+stage_"$1"
+Packaging/audit.sh "$payload"
+mv "$payload" "$output"
