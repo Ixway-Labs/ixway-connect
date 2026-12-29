@@ -29,7 +29,7 @@ audit_native() {
   local seen=0
   while IFS= read -r -d '' path; do
     echo "Inspecting $path"
-    [[ $(lipo -archs "$path") == arm64 ]]
+    [[ $(lipo -archs "$path") == arm64 ]] || exit 65
     otool -l "$path" | awk '
       $1 == "cmd" && $2 == "LC_RPATH" { exit 1 }
       $1 == "platform" && $2 ~ /^(1|MACOS)$/ { mac = 1 }
@@ -45,6 +45,6 @@ audit_native() {
     '
     seen=1
   done
-  [[ $seen == 1 ]]
+  [[ $seen == 1 ]] || exit 65
 }
 native_files | audit_native

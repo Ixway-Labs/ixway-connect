@@ -24,19 +24,23 @@ stage_access() {
   source Packaging/swift-env.sh
   swift_environment "$scratch"
   local contents="$payload/Contents" plist=Packaging/ai.ixway.connect.service.plist
-  mkdir -p "$contents/MacOS" "$contents/Helpers" "$contents/Library/LaunchAgents" "$contents/Resources"
-  plutil -lint "$plist" Packaging/Service.entitlements Packaging/App.entitlements Packaging/Info.plist
+  local agent="$contents/Helpers/Ixway Connect Service.app/Contents"
+  mkdir -p "$contents/MacOS" "$agent/MacOS" "$contents/Library/LaunchAgents" "$contents/Resources"
+  plutil -lint "$plist" Packaging/Service.entitlements Packaging/App.entitlements Packaging/Info.plist Packaging/Service-Info.plist
   cp Packaging/Info.plist "$contents/"
   local version
   version=$(cat VERSION)
-  [[ "$version" =~ ^[0-9]+[.][0-9]+[.][0-9]+$ ]]
+  [[ "$version" =~ ^[0-9]+[.][0-9]+[.][0-9]+$ ]] || exit 65
   plutil -replace CFBundleShortVersionString -string "$version" "$contents/Info.plist"
   plutil -replace CFBundleVersion -string "$version" "$contents/Info.plist"
+  cp Packaging/Service-Info.plist "$agent/Info.plist"
+  plutil -replace CFBundleShortVersionString -string "$version" "$agent/Info.plist"
+  plutil -replace CFBundleVersion -string "$version" "$agent/Info.plist"
   cp "$plist" "$contents/Library/LaunchAgents/"
   cp VERSION LICENSE "$contents/Resources/"
-  link_swift ixway-connect-service ConnectService "$contents/Helpers/ixway-connect-service"
+  link_swift ixway-connect-service ConnectService "$agent/MacOS/ixway-connect-service"
   link_swift ixway-connect ConnectApp "$contents/MacOS/ixway-connect"
-  "$contents/Helpers/ixway-connect-service" --check
+  "$agent/MacOS/ixway-connect-service" --check
 }
 
 link_swift() {
@@ -66,7 +70,7 @@ stage_worker() {
   export PATH="$otp/bin:$PATH" MIX_ENV=prod MIX_BUILD_PATH="$scratch/build"
   export ERL_COMPILER_OPTIONS=deterministic
   unset ERL_LIBS ERL_AFLAGS ERL_FLAGS ERL_ZFLAGS ELIXIR_ERL_OPTIONS
-  [[ -x "$otp/bin/erl" ]]
+  [[ -x "$otp/bin/erl" ]] || exit 65
   elixir -e '
     "1.20.5" = System.version()
     :emu = :erlang.system_info(:emu_flavor)
@@ -76,15 +80,15 @@ stage_worker() {
   '
   (
     cd worker
-    [[ $(git -C deps/tether rev-parse HEAD) == ce6148566fb55f2ea044ab97eb9e588b6dcf048e ]]
-    [[ -z $(git -C deps/tether status --porcelain) ]]
+    [[ $(git -C deps/tether rev-parse HEAD) == ce6148566fb55f2ea044ab97eb9e588b6dcf048e ]] || exit 65
+    [[ -z $(git -C deps/tether status --porcelain) ]] || exit 65
     cmp deps/tether/LICENSE ../Packaging/Notices/Tether.LICENSE
     mix compile --warnings-as-errors
     mix release --path "$release"
   )
 
   read -r erts version < <(cat "$release/releases/start_erl.data"; echo)
-  [[ "$version" == "$(cat VERSION)" && "$erts" =~ ^[0-9.]+$ ]]
+  [[ "$version" == "$(cat VERSION)" && "$erts" =~ ^[0-9.]+$ ]] || exit 65
   local runtime="erts-$erts/bin" metadata="releases/$version"
   mkdir -p "$payload/bin" "$payload/$runtime" "$payload/$metadata" "$payload/lib"
   cp "$release/$runtime"/{beam.smp,erlexec,erl_child_setup,inet_gethost} "$payload/$runtime/"

@@ -102,7 +102,8 @@ Stopping the service, revoking a grant and restoring a tool configuration
 are separate actions. Before removing the app, stop new work, preserve
 unresolved attempts, restore owned settings, handle outstanding grants
 and unregister the per-user agent. Closing the UI alone must not revoke
-the user's access. The real signed lifecycle remains unqualified.
+the user's access. The real signed lifecycle remains unqualified. See the
+[package rehearsal and canary procedure](Packaging/Distribution.md).
 
 ### Optional inference worker
 

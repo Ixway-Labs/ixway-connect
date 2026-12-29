@@ -5,6 +5,8 @@ let package = Package(
   name: "IxwayConnect",
   platforms: [.macOS(.v14)],
   products: [
+    .executable(name: "ixway-connect-release", targets: ["ConnectRelease"]),
+    .library(name: "ConnectUpdates", targets: ["ConnectUpdates"]),
     .executable(name: "ixway-connect-attachment", targets: ["ConnectAttachment"]),
     .library(name: "ConnectProxy", targets: ["ConnectProxy"]),
     .library(name: "ConnectServiceCore", targets: ["ConnectServiceCore"]),
@@ -15,6 +17,9 @@ let package = Package(
     .executableTarget(name: "ConnectAttachment"),
     .testTarget(name: "ConnectAttachmentTests", dependencies: ["ConnectAttachment"]),
     .target(name: "ConnectWire"),
+    .target(name: "ConnectUpdates", dependencies: ["ConnectWire"]),
+    .executableTarget(name: "ConnectRelease", dependencies: ["ConnectWire", "ConnectUpdates"]),
+    .testTarget(name: "ConnectUpdatesTests", dependencies: ["ConnectUpdates"]),
     .target(name: "ConnectUI", dependencies: ["ConnectServiceCore", "ConnectPreview"]),
     .executableTarget(name: "ConnectApp", dependencies: ["ConnectUI"]),
     .target(name: "ConnectReport", dependencies: ["ConnectPreview", "ConnectWire"]),
