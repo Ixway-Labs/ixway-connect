@@ -9,6 +9,25 @@ import Testing
   host.stop()
 }
 
+@Test func simultaneousHealthChecksUseIndependentChannels() async throws {
+  try await withThrowingTaskGroup(of: Void.self) { group in
+    for _ in 0..<4 {
+      group.addTask {
+        try await withCheckedThrowingContinuation { (result: CheckedContinuation<Void, Error>) in
+          DispatchQueue.global(qos: .userInitiated).async {
+            result.resume(
+              with: Result {
+                let peer = try ServiceHost.checkLocalChannel()
+                peer.stop()
+              })
+          }
+        }
+      }
+    }
+    try await group.waitForAll()
+  }
+}
+
 @Test func aSignedControlPeerMustUseTheExactTeamAndAppIdentifier() throws {
   let team = "ABCD123456"
   for identifier in [ServiceIdentity.app, ServiceIdentity.service] {

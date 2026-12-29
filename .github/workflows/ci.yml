@@ -22,7 +22,10 @@ jobs:
         with:
           persist-credentials: false
       - run: swift --version
-      - run: Packaging/test-swift.sh
+      # Keep unrelated synchronous fixtures off the XPC reply queues on small runners.
+      - run: Packaging/test-swift.sh --no-parallel
+      - name: Exercise concurrent control connections
+        run: Packaging/test-swift.sh --parallel --filter ConnectServiceCoreTests
       - name: Stage unsigned access component
         run: |
           Packaging/stage.sh access "$RUNNER_TEMP/access"
