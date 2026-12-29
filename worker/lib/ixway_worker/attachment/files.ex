@@ -4,7 +4,9 @@ defmodule IxwayWorker.Attachment.Files do
   alias IxwayWorker.Attachment.Recipe
 
   @marker ".ixway-owned-v1"
-  @dirs ~w(runtime home tmp models models/blobs models/manifests models/manifests/registry.ollama.ai models/manifests/registry.ollama.ai/library models/manifests/registry.ollama.ai/library/qwen2.5)
+  # Ollama consults both stores even for an inventory read. Create the
+  # empty v2 store here so the runtime never needs write access to either.
+  @dirs ~w(runtime home tmp models models/blobs models/manifests-v2 models/manifests models/manifests/registry.ollama.ai models/manifests/registry.ollama.ai/library models/manifests/registry.ollama.ai/library/qwen2.5)
   @home %{
     "home/.ollama" => :directory,
     "home/.ollama/id_ed25519" => :private_file,
@@ -137,23 +139,15 @@ defmodule IxwayWorker.Attachment.Files do
     dir = cfg.directory
     archive = Path.join(dir, "runtime.tgz")
     bin = Path.join(dir, "runtime")
-    # Extract only reviewed payloads. The Darwin archive also contains
-    # AppleDouble metadata which does not belong in the runtime tree.
-    names =
-      for {name, spec} <- Recipe.runtime() do
-        String.to_charlist(if spec == :directory, do: name <> "/", else: name)
-      end
-
+    # The verified Darwin archive contains binary extended attributes that
+    # OTP rejects in PAX records. Use the built-in reader with exact members,
+    # an empty environment, no recursion and no extended metadata.
     with true <- marker?(cfg, sha),
+         {:unix, :darwin} <- :os.type(),
          :ok <- make_dirs(dir),
          :ok <- copy_inputs(cfg),
          :ok <- verify(archive, @recipe.runtime_archive_bytes, @recipe.runtime_archive_sha256),
-         :ok <-
-           :erl_tar.extract(String.to_charlist(archive), [
-             :compressed,
-             {:files, names},
-             {:cwd, String.to_charlist(bin)}
-           ]),
+         :ok <- unpack_darwin(archive, bin),
          :ok <- File.rm(archive),
          :ok <- verify_owned(cfg, sha) do
       :ok
@@ -162,6 +156,28 @@ defmodule IxwayWorker.Attachment.Files do
     end
   rescue
     _ -> {:error, :installation_incomplete}
+  end
+
+  defp unpack_darwin(archive, bin) do
+    options =
+      ~w(-i COPYFILE_DISABLE=1 PATH=/usr/bin:/bin /usr/bin/tar --no-mac-metadata --no-xattrs --no-acls --no-fflags --no-same-owner --no-recursion -xzf)
+
+    args = options ++ [archive, "-C", bin, "--"] ++ Map.keys(Recipe.runtime())
+
+    case System.cmd("/usr/bin/env", args, stderr_to_stdout: true) do
+      {"", 0} -> :ok
+      _ -> :error
+    end
+  end
+
+  # Include every regular payload, including auxiliary executables, dynamic
+  # libraries and Metal programs. The inventory separately checks link targets.
+  def runtime_digest(bin) do
+    Recipe.runtime()
+    |> Enum.filter(fn {_, size} -> is_integer(size) end)
+    |> Enum.sort()
+    |> Enum.map(fn {name, _} -> [digest(Path.join(bin, name)), "  ", name, "\n"] end)
+    |> Recipe.sha()
   end
 
   defp make_dirs(dir) do
@@ -200,6 +216,8 @@ defmodule IxwayWorker.Attachment.Files do
          false <- Map.has_key?(paths, "runtime.tgz"),
          true <- Enum.all?(layout(), fn {name, spec} -> Map.get(paths, name) == spec end),
          :ok <- verify_files(cfg.directory, tl(Recipe.files())),
+         true <-
+           runtime_digest(Path.join(cfg.directory, "runtime")) == @recipe.runtime_tree_sha256,
          size = Map.fetch!(Recipe.runtime(), "ollama"),
          :ok <-
            verify(
@@ -211,6 +229,8 @@ defmodule IxwayWorker.Attachment.Files do
     else
       _ -> {:error, :drift}
     end
+  rescue
+    File.Error -> {:error, :drift}
   end
 
   defp layout do

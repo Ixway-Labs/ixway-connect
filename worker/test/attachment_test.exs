@@ -134,10 +134,44 @@ defmodule IxwayWorker.AttachmentTest do
 
     assert {:error, :not_bound} = Attachment.authorize(owner, %{})
     assert {:error, :handoff_refused} = Attachment.verify_socket(owner, %{}, :unknown)
+
+    assert {:error, :invalid_state} =
+             Attachment.seal_diagnostic(owner, c.plan.sha256, "unknown", :unknown)
+
     assert {:error, :invalid_state} = Attachment.load(owner, c.plan.sha256)
     assert :ok = Attachment.disconnect(owner)
     refute File.exists?(c.cfg.directory)
     assert File.read!(c.source) == "retained"
+  end
+
+  test "only the exact unbound boot can seal once and a failed custody check closes admission",
+       c do
+    for change <- [
+          %{drained?: fn -> false end},
+          %{check: fn -> {:ok, %{budget() | observed_at_ms: 1}} end},
+          %{check: fn -> {:ok, %{budget() | normal_pressure: false}} end},
+          %{check: fn -> {:ok, %{budget() | memory_limit_bytes: nil}} end}
+        ] do
+      # Exercise refusal transitions without a running engine.
+      {:ok, owner} = Attachment.start_link(c.options)
+      initial = :sys.get_state(owner)
+      GenServer.stop(owner)
+      loaded = %{initial | cfg: Map.merge(c.cfg, change), phase: :loaded, boot: "boot", size: 1}
+      seal = {:seal_diagnostic, c.plan.sha256, "boot", :unknown}
+
+      for wrong <- [put_elem(seal, 1, @other), put_elem(seal, 2, "old")] do
+        assert {:reply, {:error, :invalid_state}, ^loaded} =
+                 Attachment.handle_call(wrong, nil, loaded)
+      end
+
+      assert {:reply, {:error, :diagnostic_refused}, %{phase: :withheld, identity: nil} = closed} =
+               Attachment.handle_call(seal, nil, loaded)
+
+      for message <- [seal, {:bind, @identity}, {:load, c.plan.sha256}] do
+        assert {:reply, {:error, :invalid_state}, ^closed} =
+                 Attachment.handle_call(message, nil, closed)
+      end
+    end
   end
 
   test "critical facts and clocks must be current before each handoff", c do

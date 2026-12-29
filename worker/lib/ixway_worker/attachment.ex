@@ -61,6 +61,17 @@ defmodule IxwayWorker.Attachment do
   def verify_socket(owner, assignment, socket),
     do: call(owner, {:verify, assignment, socket}, 3000)
 
+  @doc """
+  Check one diagnostic connection to an unbound, loaded child and close
+  serving admission permanently for that boot. Sends no data. The trusted
+  local caller must obtain independent consent and record durable custody
+  before any possible submission. This is never a serving authorization,
+  evidence of completion or permission to reuse the slot.
+  """
+  @spec seal_diagnostic(owner(), String.t(), String.t(), :gen_tcp.socket()) :: :ok | failure()
+  def seal_diagnostic(owner, digest, boot, socket),
+    do: call(owner, {:seal_diagnostic, digest, boot, socket}, 3000)
+
   @doc "Current ownership and observed incarnation, with no credentials or inference grant."
   @spec status(owner()) :: {:ok, map()} | failure()
   def status(owner), do: call(owner, :status)
@@ -158,6 +169,26 @@ defmodule IxwayWorker.Attachment do
       {:reply, :ok, s}
     else
       _ -> deny(s, :handoff_refused)
+    end
+  end
+
+  def handle_call(
+        {:seal_diagnostic, sha, boot, socket},
+        _,
+        %{phase: :loaded, sha: sha, boot: boot, identity: nil} = s
+      )
+      when is_binary(boot) do
+    closed = withhold(s)
+
+    with true <- Plan.drained?(s.cfg),
+         :ok <- eligible(s),
+         {:ok, _} <- resident(s),
+         :ok <- eligible(s),
+         {:ok, peer} <- Probe.socket(s.cfg.port, socket),
+         :ok <- Native.socket(s.child, peer) do
+      {:reply, :ok, closed}
+    else
+      _ -> deny(closed, :diagnostic_refused)
     end
   end
 

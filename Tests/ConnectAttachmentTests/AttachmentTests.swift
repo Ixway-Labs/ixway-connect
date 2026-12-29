@@ -36,6 +36,41 @@ private func local(_ fd: Int32) throws -> sockaddr_in {
 
 @Suite(.serialized)
 struct AttachmentTests {
+  @Test func startupRequiresALiveOwner() throws {
+    let pipe = Pipe()
+    let fd = pipe.fileHandleForReading.fileDescriptor
+    #expect(OwnedProcess.waitingOnOwner(fd))
+    try pipe.fileHandleForWriting.close()
+    #expect(!OwnedProcess.waitingOnOwner(fd))
+    #expect(!OwnedProcess.waitingOnOwner(-1))
+  }
+
+  @Test func listenerAloneIsNotReadyAndReadinessSendsNoBytes() throws {
+    let listener = socket(AF_INET, SOCK_STREAM, 0)
+    defer { close(listener) }
+    var destination = loopback()
+    let bound = address(&destination) { Darwin.bind(listener, $0, $1) }
+    guard bound == 0, listen(listener, 2) == 0 else { throw TestFailure() }
+    let port = UInt16(bigEndian: try local(listener).sin_port)
+    var server: Int32 = -1
+    defer { if server >= 0 { close(server) } }
+    var checks = 0
+    let ready = OwnedProcess.ready(port: port, until: .now + .seconds(2)) { peer in
+      checks += 1
+      if checks == 1 {
+        #expect(!RuntimeSockets.owns(pid: getpid(), port: port, remote: peer))
+        return false
+      }
+      if server < 0 { server = accept(listener, nil, nil) }
+      return RuntimeSockets.owns(pid: getpid(), port: port, remote: peer)
+    }
+    #expect(ready)
+    #expect(checks >= 2)
+    var byte: UInt8 = 0
+    #expect(recv(server, &byte, 1, 0) == 0)
+    #expect(!OwnedProcess.ready(port: port, until: .now + .milliseconds(50)) { _ in false })
+  }
+
   @Test func verifiesTheExactChildAndAcceptedLoopbackConnection() throws {
     let listener = socket(AF_INET, SOCK_STREAM, 0)
     let caller = socket(AF_INET, SOCK_STREAM, 0)

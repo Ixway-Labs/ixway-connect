@@ -15,7 +15,7 @@ defmodule IxwayWorker.Attachment.Native do
   end
 
   defp accept(p) do
-    with {:ok, "READY " <> uuid} <- reply(p, 12_000),
+    with {:ok, "READY " <> uuid} <- reply(p, 40_000),
          true <-
            Regex.match?(
              ~r/\A[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\z/,

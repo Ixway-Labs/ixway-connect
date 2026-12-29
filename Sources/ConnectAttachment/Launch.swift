@@ -95,19 +95,73 @@ struct OwnedProcess {
   let boot: Boot
   let inventory: Inventory
 
+  // The control pipe must remain open and quiet until READY. Owner loss
+  // during hardware discovery must end startup promptly.
+  static func waitingOnOwner(_ fd: Int32) -> Bool {
+    guard fd >= 0 else { return false }
+    var watched = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+    return Darwin.poll(&watched, 1, 0) == 0
+  }
+
   static func start(_ spec: Launch) -> Self? {
     guard let inventory = Inventory(root: spec.root), let child = spec.start() else { return nil }
-    let cutoff = ContinuousClock.now + .seconds(8)
-    while child.isRunning && ContinuousClock.now < cutoff {
+    // The server runs GPU discovery after listen and before serving HTTP.
+    // Budget for its first 30-second pass without extending any turn.
+    let cutoff = ContinuousClock.now + .seconds(36)
+    while child.isRunning && waitingOnOwner(STDIN_FILENO) && ContinuousClock.now < cutoff {
       if let boot = Boot.observe(child.processIdentifier, parent: getpid(), executable: spec.binary)
       {
         let process = Self(spec: spec, child: child, boot: boot, inventory: inventory)
-        if process.current(remote: nil) { return process }
+        if process.current(remote: nil) {
+          if ready(
+            port: spec.port, until: cutoff,
+            live: { child.isRunning && waitingOnOwner(STDIN_FILENO) },
+            accepted: { process.current(remote: $0) })
+          {
+            return process
+          }
+          break
+        }
       }
       usleep(20_000)
     }
     if child.isRunning { child.terminate() }
     return nil
+  }
+
+  // Binding a listening socket can precede the runtime's accept loop by
+  // several seconds. Require this process to accept a byte-free connection
+  // within the startup deadline. Real requests still verify their own tuple.
+  static func ready(
+    port: UInt16, until cutoff: ContinuousClock.Instant, live: () -> Bool = { true },
+    accepted: (UInt16) -> Bool
+  ) -> Bool {
+    let fd = socket(AF_INET, SOCK_STREAM, 0)
+    guard fd >= 0 else { return false }
+    defer { close(fd) }
+    guard fcntl(fd, F_SETFL, O_NONBLOCK) == 0 else { return false }
+    var address = sockaddr_in()
+    address.sin_family = sa_family_t(AF_INET)
+    address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+    address.sin_addr.s_addr = UInt32(INADDR_LOOPBACK).bigEndian
+    address.sin_port = port.bigEndian
+    var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+    let started = withUnsafeMutablePointer(to: &address) {
+      $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+        let status = Darwin.connect(fd, $0, length)
+        guard status == 0 || errno == EINPROGRESS else { return false }
+        return getsockname(fd, $0, &length) == 0
+      }
+    }
+    guard started, length == MemoryLayout<sockaddr_in>.size, address.sin_family == AF_INET,
+      address.sin_addr.s_addr == UInt32(INADDR_LOOPBACK).bigEndian, address.sin_port != 0
+    else { return false }
+    let peer = UInt16(bigEndian: address.sin_port)
+    while live() && ContinuousClock.now < cutoff {
+      if accepted(peer) { return true }
+      usleep(20_000)
+    }
+    return false
   }
 
   func current(remote: UInt16?) -> Bool {

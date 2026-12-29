@@ -14,6 +14,7 @@ defmodule IxwayWorker.Attachment.Recipe do
     runtime_version: "0.40.26",
     runtime_license: "MIT",
     runtime_executable_sha256: "eb6748dab8cc8ce7500ab0be0b7004b0b57fe888d8733087650ab5c928d9efe5",
+    runtime_tree_sha256: "0e29f6b25c67c22819d7a9da4bd1df32e2658bd295016b162b4eae73ba368ef4",
     runtime_archive_sha256: "9398294c675959cbe0e01aa87682dc01efd36a38d307eaa7ce1ba4bae040ab3c",
     runtime_archive_bytes: 199_141_603,
     recipe_sha256: "4f5575c2e3323017e088025c29f1b2ac0eaebc56e328e400b6b5a3a05794eeab",
