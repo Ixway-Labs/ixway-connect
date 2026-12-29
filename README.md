@@ -12,6 +12,11 @@ The optional worker is a separate, opt-in process. Only offer a machine for
 authorized test work. The machine running a turn can see its input. Pairing a
 device does not give it access to any project's traffic.
 
+## License
+
+Ixway Connect is licensed under the [GNU Affero General Public License, version 3 only](LICENSE)
+(`AGPL-3.0-only`). Third-party components retain their respective licenses.
+
 ## Development
 
 Use an isolated test account, a disposable home and synthetic requests.
