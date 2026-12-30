@@ -216,19 +216,19 @@ public struct OfflinePreview: Sendable {
       guard reading.supported else { return .blocked }
       if !reading.awake { return .asleep }
       if reading.onAC == false { return .onBattery }
-      if reading.idle == false { return .active }
       if reading.pressureNormal == false { return .pressure }
       if reading.thermalNominal == false { return .thermal }
       if personalContention == true { return .contention }
       if capacity.policyFits == false { return .blocked }
-      guard reading.onAC == true, reading.idle == true,
+      guard reading.onAC == true, let idle = reading.idle,
         reading.pressureNormal == true, reading.thermalNominal == true,
         personalContention == false, let usable = capacity.usableNowBytes,
         let resource = inventory.resources.first, resource.cpuCores.value != nil,
         let free = resource.freeStorageBytes.value
       else { return .missingSignal }
       guard usable > 0, free >= policy.minimumFreeStorageBytes else { return .blocked }
-      return .idle
+      // A queued review may wait only when activity is the sole obstacle.
+      return idle ? .idle : .active
     }
 
     disclosure = PreviewDisclosure(

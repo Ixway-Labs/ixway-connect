@@ -32,6 +32,46 @@ extension PreviewTests {
         == .paused)
   }
 
+  @Test func activeMeansOnlyTheIdleIntervalIsMissing() throws {
+    var active = reading
+    active.idle = false
+    let waiting = try preview(active).disclosure.availability
+    #expect(waiting.reason == .active)
+    #expect(!waiting.available)
+
+    for (field, reason): (WritableKeyPath<MacReading, Bool?>, AvailabilityReason) in [
+      (\.onAC, .onBattery), (\.pressureNormal, .pressure), (\.thermalNominal, .thermal),
+    ] {
+      var r = active
+      r[keyPath: field] = false
+      #expect(try preview(r).disclosure.availability.reason == reason)
+      r[keyPath: field] = nil
+      #expect(try preview(r).disclosure.availability.reason == .missingSignal)
+    }
+    #expect(try preview(active, contention: true).disclosure.availability.reason == .contention)
+    #expect(try preview(active, contention: nil).disclosure.availability.reason == .missingSignal)
+    #expect(try preview(active, after: 15_000).disclosure.availability.reason == .missingSignal)
+
+    for field in [\MacReading.memory, \.freeMemory, \.cores, \.storage, \.freeStorage, \.gpu] {
+      var r = active
+      r[keyPath: field] = nil
+      #expect(try preview(r).disclosure.availability.reason == .missingSignal)
+    }
+    let owner = try policy()
+    var r = active
+    r.freeMemory = owner.reserveMemoryBytes
+    #expect(try preview(r).disclosure.availability.reason == .blocked)
+    r = active
+    r.freeStorage = owner.minimumFreeStorageBytes - 1
+    #expect(try preview(r).disclosure.availability.reason == .blocked)
+    r = active
+    r.memory = owner.memoryLimitBytes
+    #expect(try preview(r).disclosure.availability.reason == .blocked)
+    r.pressureNormal = false
+    #expect(try preview(r, consent: false).disclosure.availability.reason == .paused)
+    #expect(try preview(r, paused: true).disclosure.availability.reason == .paused)
+  }
+
   @Test func noConsentAndNoPolicyByDefault() throws {
     let local = try OfflinePreview(
       reading: reading, policy: nil, consent: false, paused: true, personalContention: nil,
