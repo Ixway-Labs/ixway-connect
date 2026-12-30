@@ -75,6 +75,9 @@ func publicToolInputsAreReversible(login: ProviderLogin) throws {
   #expect(preview.rows.map(\.dialect) == ["responses", "anthropic"])
   #expect(preview.rows.map(\.endpoint) == [local + "/v1", local])
   #expect(preview.rows.map(\.login) == [login, login])
+  for row in preview.rows {
+    #expect(row.notices.contains { $0.contains("retries") })
+  }
   #expect(!String(reflecting: preview).contains("ixl_"))
   #expect(!String(reflecting: preview).contains("fixture-only"))
   #expect(try h.files.read(ConfigurationFiles.journal) == nil)
@@ -85,6 +88,7 @@ func publicToolInputsAreReversible(login: ProviderLogin) throws {
   #expect(state.port == port)
   #expect(state.configured == both)
   #expect(state.changed.isEmpty)
+  #expect(state.needsReview.isEmpty)
   #expect(!state.pendingRecovery)
   let sealed = try #require(try h.files.read(ConfigurationFiles.journal))
   #expect(sealed.mode == 0o600)
@@ -102,6 +106,9 @@ func publicToolInputsAreReversible(login: ProviderLogin) throws {
   #expect(toml.contains("wire_api = \"responses\""))
   #expect(toml.contains("requires_openai_auth = \(login == .client)"))
   #expect(toml.contains("supports_websockets = false"))
+  let provider = try #require(toml.components(separatedBy: "[model_providers.ixway]\r\n").last)
+  #expect(provider.contains("request_max_retries = 0\r\n"))
+  #expect(provider.contains("stream_max_retries = 0\r\n"))
   #expect(toml.contains(h.identity.token(.codex)))
   #expect(!toml.contains(h.identity.token(.claudeCode)))
   let root = try CheckedJSON.object(claude.bytes)
@@ -109,6 +116,8 @@ func publicToolInputsAreReversible(login: ProviderLogin) throws {
   #expect(root["permissions"] as? [String: [String]] == ["deny": ["Read(example)"]])
   #expect(env["ANTHROPIC_BASE_URL"] == local)
   #expect(env["ANTHROPIC_MODEL"] == "example-writing")
+  #expect(env["CLAUDE_CODE_MAX_RETRIES"] == "0")
+  #expect(env["CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK"] == "1")
   let key = h.identity.token(.claudeCode)
   #expect(
     env["ANTHROPIC_CUSTOM_HEADERS"]
@@ -252,7 +261,10 @@ func publicToolInputsAreReversible(login: ProviderLogin) throws {
   let h = try ToolHome()
   for name in [
     "OPENAI_BASE_URL", "CODEX_PROFILE", "ANTHROPIC_MODEL", "ANTHROPIC_CUSTOM_HEADERS",
-    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_MAX_RETRIES",
+    "CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK", "CLAUDE_CODE_RETRY_WATCHDOG",
+    "CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST", "CLAUDE_CODE_USE_ANTHROPIC_AWS",
+    "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD", "CLAUDE_CODE_USE_MANTLE",
   ] {
     let settings = try h.settings(environment: [name: "example"])
     #expect(throws: ProxyError.overrideDetected) { try settings.preview(both, proxy: h.proxy) }
@@ -272,6 +284,21 @@ func publicToolInputsAreReversible(login: ProviderLogin) throws {
   #expect(try h.files.read(claudePath) == nil)
 }
 
+@Test func consistentRetrySettingsCanBeReviewedAndRestored() throws {
+  let h = try ToolHome()
+  let vars = [
+    "CLAUDE_CODE_MAX_RETRIES": "0", "CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK": "1",
+  ]
+  let original = try JSONSerialization.data(
+    withJSONObject: ["env": vars], options: [.prettyPrinted])
+  try h.write(claudePath, original)
+  let settings = try h.settings(environment: vars)
+  let preview = try settings.preview([.claudeCode], proxy: h.proxy)
+  try settings.apply(preview, proxy: h.proxy)
+  try settings.disconnect([.claudeCode])
+  #expect(try h.files.read(claudePath)?.bytes == original)
+}
+
 @Test func conflictingOrMalformedFilesAreLeftAlone() throws {
   let h = try ToolHome()
   let settings = try h.settings()
@@ -287,6 +314,14 @@ func publicToolInputsAreReversible(login: ProviderLogin) throws {
   for entry in [
     #"{"env":1}"#, #"{"model":"different"}"#, #"{"env":{},"env":{}}"#,
     #"{"env":{"ANTHROPIC_CUSTOM_HEADERS":0}}"#,
+    #"{"env":{"CLAUDE_CODE_MAX_RETRIES":"4"}}"#,
+    #"{"env":{"CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK":"0"}}"#,
+    #"{"env":{"CLAUDE_CODE_RETRY_WATCHDOG":"1"}}"#,
+    #"{"fallbackModel":"other"}"#,
+    #"{"env":{"CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST":"1"}}"#,
+    #"{"env":{"CLAUDE_CODE_USE_ANTHROPIC_AWS":"1"}}"#,
+    #"{"env":{"CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD":"1"}}"#,
+    #"{"env":{"CLAUDE_CODE_USE_MANTLE":"1"}}"#,
     #"{"env":{"ANTHROPIC_CUSTOM_HEADERS":"X-IXWAY-KEY: stale"}}"#, "null", "[]", "{",
   ] {
     try h.write(claudePath, Data(entry.utf8))

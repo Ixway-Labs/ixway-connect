@@ -62,12 +62,20 @@ personal access enabled are prerequisites for the following experiment.
    Code uses Messages. Each receives its own local credential. A gateway login
    can use project providers and approved translations. Client login keeps
    the provider login in your tool and requires a compatible passthrough.
+   Connect sets the Ixway provider's request and stream retries to zero in
+   Codex. In Claude Code's user settings, it disables request retries and
+   non-streaming fallback. These settings affect Claude Code while configured.
+   If an older Connect configuration lacks these controls, the proxy stays
+   paused. Close the affected tools, disconnect them in Connect to restore
+   the previous files, start the proxy, then review and apply the new settings.
 3. Restart each tool. Check for shell, project and managed settings that can
    override a selection made by a login service. In a disposable test project,
    send a synthetic prompt only after checking the active configuration and
    budget. Confirm each proxy response and the actual route at the gateway.
    The time of the last response is held in memory. A response alone cannot
-   establish which upstream handled a request.
+   establish which upstream handled a request. If a stream breaks or you
+   lose the reply, check the original request at the gateway before you
+   try again. A tool version, override or manual retry can submit work twice.
 4. A stopped or offline proxy leaves the tool pointed at loopback. For a
    remote machine, use the manual instructions on the tool card and a separate
    scoped credential. Never export a local key. If a renewal outcome is

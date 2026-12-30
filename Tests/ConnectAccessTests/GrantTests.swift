@@ -540,6 +540,47 @@ func failedLocalDeletionRemainsPendingUntilExplicitRetry(step: Int) async throws
   }
 }
 
+@Test func earlierToolSettingsRequireReviewBeforeTheListenerCanReopen() async throws {
+  let fixture = try await RemovalFixture()
+  defer { fixture.close() }
+  var binding = fixture.saved
+  binding.enabled = true
+  try binding.save(to: fixture.store)
+  let files = try ConfigurationFiles(home: fixture.home)
+  let journal = ConfigurationJournal(files: files, identity: fixture.identity)
+  let path = ".codex/config.toml"
+  let original = FileImage(Data("# Original\n".utf8), mode: 0o640)
+  let installed = FileImage(Data("# Previously installed\n".utf8))
+  let entry = ManagedFile(
+    path: path, original: original, installed: installed.fingerprint, port: 47700)
+  try files.locked {
+    try files.replace(path, with: original, expecting: nil)
+    try journal.transact(
+      [FileChange(path: path, before: original, after: installed)],
+      current: journal.load(), managed: [.codex: entry])
+  }
+  let agent = await fixture.reopen()
+  let status = await agent.perform(.inspect)
+  #expect(status.port == nil && status.issue == .conflict)
+  let prior = try #require(status.tools.first { $0.id == "codex" })
+  #expect(prior.configured && !prior.changed && prior.needsReview == true)
+  let snapshot = try JSONEncoder().encode(status)
+  let decoded = try JSONDecoder().decode(AccessView.self, from: snapshot)
+  #expect(decoded.tools.first { $0.id == "codex" }?.needsReview == true)
+  let denied = await agent.perform(.start)
+  #expect(denied.port == nil && denied.issue == .conflict)
+  #expect(try files.read(path)?.fingerprint == installed.fingerprint)
+  _ = await agent.perform(.stop)
+  let restored = await agent.perform(.restore(["codex"]))
+  #expect(restored.issue == nil && !restored.tools.contains { $0.configured })
+  #expect(try files.read(path)?.fingerprint == original.fingerprint)
+  let fresh = await agent.perform(.start)
+  #expect(fresh.issue == nil && fresh.port != nil)
+  let preview = await agent.perform(.review(["codex"]))
+  #expect(preview.reviewID != nil)
+  _ = await agent.perform(.stop)
+}
+
 @Test func interruptedSettingsRecoveryProtectsLocalKeysAfterGrantLoss() async throws {
   let fixture = try await RemovalFixture()
   defer { fixture.close() }

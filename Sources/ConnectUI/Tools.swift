@@ -26,7 +26,11 @@ extension Dashboard {
               systemImage: "exclamationmark.triangle")
           }
           if tool.configured {
-            if let when = tool.lastResponse {
+            if tool.needsReview == true {
+              Label(
+                "The proxy is paused. Close and disconnect tools with older settings, then start the proxy and review the new retry settings.",
+                systemImage: "exclamationmark.triangle")
+            } else if let when = tool.lastResponse {
               Label("Upstream response at \(when.formatted())", systemImage: "checkmark.circle")
             } else {
               Text("Configured. No upstream response seen since the last change or restart.")

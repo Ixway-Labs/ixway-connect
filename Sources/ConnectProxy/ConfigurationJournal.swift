@@ -6,6 +6,9 @@ struct ManagedFile: Codable {
   let original: FileImage?
   let installed: Data
   let port: UInt16
+  // Older journals must stay readable for exact restoration. Only the
+  // reviewed renderer can mark a file as using the current retry settings.
+  var retryPolicyRevision: Int?
 }
 
 struct FileChange {

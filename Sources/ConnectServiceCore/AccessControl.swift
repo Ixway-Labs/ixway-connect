@@ -61,10 +61,12 @@ public struct ToolSummary: Codable, Identifiable, Sendable {
   public let remoteEndpoint: String
   public let instructions: String
   public let lastResponse: Date?
+  public let needsReview: Bool?
 
   package init(
     id: String, model: String, login: String, configured: Bool,
-    changed: Bool, remoteEndpoint: String, instructions: String, lastResponse: Date?
+    changed: Bool, remoteEndpoint: String, instructions: String, lastResponse: Date?,
+    needsReview: Bool? = nil
   ) {
     self.id = id
     self.model = model
@@ -74,6 +76,7 @@ public struct ToolSummary: Codable, Identifiable, Sendable {
     self.remoteEndpoint = remoteEndpoint
     self.instructions = instructions
     self.lastResponse = lastResponse
+    self.needsReview = needsReview
   }
 }
 

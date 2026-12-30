@@ -16,7 +16,11 @@ enum ToolAdapter {
         let headers = (env["ANTHROPIC_CUSTOM_HEADERS"] ?? "") as? String
       else { throw ProxyError.unsupportedConfiguration }
       guard rule.login == .client || document["apiKeyHelper"] == nil,
-        claudeOverrides.isDisjoint(with: env.keys), document["model"] == nil
+        claudeOverrides.isDisjoint(with: env.keys), document["model"] == nil,
+        document["fallbackModel"] == nil,
+        claudeRetryPolicy.allSatisfy({ name, value in
+          env[name] == nil || env[name] as? String == value
+        })
       else { throw ProxyError.overrideDetected }
       var lines = headers.split(whereSeparator: { $0.isNewline }).map(String.init)
       for line in lines {
@@ -34,6 +38,7 @@ enum ToolAdapter {
         "ANTHROPIC_MODEL": rule.model,
         "ANTHROPIC_CUSTOM_HEADERS": lines.joined(separator: "\n"),
       ]
+      updates.merge(claudeRetryPolicy) { _, required in required }
       if rule.login == .gateway {
         updates["ANTHROPIC_AUTH_TOKEN"] = key
         updates["ANTHROPIC_API_KEY"] = ""
@@ -42,7 +47,17 @@ enum ToolAdapter {
     }
   }
 
+  // A failed stream can follow a completed POST. A non-streaming fallback
+  // submits it again even when ordinary retries are disabled.
+  static let claudeRetryPolicy = [
+    "CLAUDE_CODE_MAX_RETRIES": "0",
+    "CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK": "1",
+  ]
+
   static let claudeOverrides: Set<String> = [
+    "CLAUDE_CODE_RETRY_WATCHDOG",
+    "CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST", "CLAUDE_CODE_USE_ANTHROPIC_AWS",
+    "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD", "CLAUDE_CODE_USE_MANTLE",
     "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY",
     "ANTHROPIC_SMALL_FAST_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL",
     "ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL",
@@ -106,6 +121,7 @@ private enum CodexDocument {
       "", "[model_providers.ixway]", "name = \"Ixway\"", "base_url = \"\(endpoint)\"",
       "wire_api = \"responses\"", "requires_openai_auth = \(rule.login == .client)",
       "supports_websockets = false",
+      "request_max_retries = 0", "stream_max_retries = 0",
       "http_headers = { \"x-ixway-key\" = \"\(key)\", \"x-ixway-harness\" = \"codex\" }", "",
     ]
     return Data((lines + provider).joined(separator: newline).utf8)

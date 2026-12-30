@@ -401,6 +401,7 @@ public actor AccessAgent {
     }
     let info = try settings.status()
     guard !info.pendingRecovery else { throw ConnectionIssue.pendingRecovery }
+    guard info.needsReview.isEmpty else { throw ConnectionIssue.conflict }
     try await vault.resume()
     do {
       try proxy.start(port: info.port ?? 0)
@@ -537,7 +538,7 @@ public actor AccessAgent {
           id: tool.rawValue, model: rule.model, login: rule.login.rawValue,
           configured: info.configured.contains(tool), changed: info.changed.contains(tool),
           remoteEndpoint: manual.endpoint, instructions: manual.instructions,
-          lastResponse: responses[tool])
+          lastResponse: responses[tool], needsReview: info.needsReview.contains(tool))
       }
       if let grant = try await vault.load() {
         view.expires = grant.expires

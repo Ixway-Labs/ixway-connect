@@ -24,6 +24,7 @@ public struct ToolStatus: Sendable {
   public let port: UInt16?
   public let configured: [ProxyTool]
   public let changed: [ProxyTool]
+  public let needsReview: [ProxyTool]
 }
 
 public struct ManualRoute: Sendable {
@@ -34,6 +35,7 @@ public struct ManualRoute: Sendable {
 }
 
 public struct ToolConfigurations: Sendable {
+  private static let retryPolicyRevision = 1
   private let files: ConfigurationFiles
   private let locations: ToolLocations
   private let identity: LocalIdentity
@@ -70,7 +72,10 @@ public struct ToolConfigurations: Sendable {
     }
     return ToolStatus(
       pendingRecovery: !state.pending.isEmpty, port: state.managed.values.first?.port,
-      configured: configured, changed: changed)
+      configured: configured, changed: changed,
+      needsReview: configured.filter {
+        state.managed[$0]?.retryPolicyRevision != Self.retryPolicyRevision
+      })
   }
 
   /// Build a short-lived preview. The original bytes stay inside the service.
@@ -175,7 +180,8 @@ public struct ToolConfigurations: Sendable {
       }
       let after = FileImage(rendered)
       managed[tool] = ManagedFile(
-        path: path, original: original, installed: after.fingerprint, port: port)
+        path: path, original: original, installed: after.fingerprint, port: port,
+        retryPolicyRevision: Self.retryPolicyRevision)
       changes.append(FileChange(path: path, before: before, after: after))
       let notices = [
         before == nil
@@ -183,6 +189,9 @@ public struct ToolConfigurations: Sendable {
         rule.login == .client
           ? "Forward this tool's provider login to the selected gateway."
           : "Use the gateway's provider access.",
+        tool == .codex
+          ? "Disable request and stream retries for the Ixway provider."
+          : "Disable request retries and non-streaming fallback in Claude Code settings.",
         "Check shell, project, IDE and command-line overrides. Restart the tool and verify the route.",
       ]
       rows.append(

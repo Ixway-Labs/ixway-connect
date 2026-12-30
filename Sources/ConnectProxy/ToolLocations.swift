@@ -18,7 +18,13 @@ struct ToolLocations: Sendable {
     directories = [
       .codex: environment["CODEX_HOME"] ?? "", .claudeCode: environment["CLAUDE_CONFIG_DIR"] ?? "",
     ]
-    activeVariables = Set(environment.compactMap { $0.value.isEmpty ? nil : $0.key })
+    activeVariables = Set(
+      environment.compactMap { name, value in
+        if let required = ToolAdapter.claudeRetryPolicy[name] {
+          return value == required ? nil : name
+        }
+        return value.isEmpty ? nil : name
+      })
     self.projectDirectory = projectDirectory?.standardizedFileURL
     self.managedPaths =
       managedPaths ?? [
@@ -58,7 +64,7 @@ struct ToolLocations: Sendable {
         "CODEX_PROFILE", "CODEX_BASE_URL", "OPENAI_BASE_URL", "CODEX_MODEL", "CODEX_MODEL_PROVIDER",
       ]
     case .claudeCode:
-      conflicts = ToolAdapter.claudeOverrides.union([
+      conflicts = ToolAdapter.claudeOverrides.union(ToolAdapter.claudeRetryPolicy.keys).union([
         "ANTHROPIC_BASE_URL", "ANTHROPIC_MODEL", "ANTHROPIC_CUSTOM_HEADERS",
       ])
       if login == .gateway { conflicts.formUnion(["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"]) }
