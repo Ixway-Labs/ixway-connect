@@ -33,7 +33,7 @@ setting or parent request. The version 1 control frames stay unchanged.
 Pin the expected capability to the approved build. A true `runtime` flag
 only identifies the backend. It confers no permission to serve.
 
-The module must provide three bounded, local functions.
+The module must provide four bounded, local functions.
 
 * `profile/0` pins the consenting owner's digest, channel, journal and
   Attachment paths, helper digest and port. The parent must propose exactly
@@ -43,10 +43,27 @@ The module must provide three bounded, local functions.
   is five seconds and both clocks must leave over 100 ms at the time of
   reading. Each decision has a 100 ms deadline. Each profile and observation
   is limited to 65,536 bytes in Erlang external term format.
+* `witness/0` returns `{:ok, %{checkpoint: observation, custody: observation | nil}}`
+  from one atomic read of the protected store. Return `{:error, reason}` if the
+  snapshot is unavailable or incomplete. The entire snapshot is limited to
+  65,536 bytes. Preserve each observation's own profile digest, original clocks
+  and lifetime. Read the independent checkpoint directly from its durable
+  record. Never derive it from a custody claim. Do not expose either through
+  separate `read/1` calls.
 * `publish/2` durably advances an independent witness only from the exact
   predecessor to the next sequence and digest. The serial writer requires
   matching acknowledgement and independent readback. Refresh custody and
   drain evidence for the new checkpoint before relying on them.
+
+Before binding, a valid checkpoint can coexist with `custody: nil`. A fresh
+checkpoint can still confirm an append after custody expires. It cannot
+renew custody. Serving requires both observations to be fresh and the
+custody claim to match the checkpoint sequence and digest, engine owner,
+deployment, boot, inventory, plan and receipt. If the checkpoint advances
+before independent custody is established for it, keep sharing closed.
+An expired checkpoint cannot support publication or serving. Preserve
+holds when publication is incomplete. Keep the separate comparisons to
+the local journal at activation and admission.
 
 See `Control.Runtime.Records` for the exact record shapes. Keep owner
 consent, committed enrollment, plan approval, measured deployment, capacity,

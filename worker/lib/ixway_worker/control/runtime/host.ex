@@ -8,6 +8,7 @@ defmodule IxwayWorker.Control.Runtime.Host do
   action but cannot supply approval, provisioning or execution evidence.
   """
 
+  alias IxwayWorker.Attachment.Recipe
   alias IxwayWorker.Control.Runtime.Decision
 
   @type refusal :: {:error, atom()}
@@ -51,7 +52,7 @@ defmodule IxwayWorker.Control.Runtime.Host do
   def configured?(module) do
     is_atom(module) and not is_nil(module) and Code.ensure_loaded?(module) and
       function_exported?(module, :profile, 0) and function_exported?(module, :read, 1) and
-      function_exported?(module, :publish, 2)
+      function_exported?(module, :witness, 0) and function_exported?(module, :publish, 2)
   end
 
   @doc false
@@ -70,6 +71,28 @@ defmodule IxwayWorker.Control.Runtime.Host do
     do: Decision.review(host, receipt, action, ctx)
 
   def review(module, receipt, action, ctx), do: module.review(receipt, action, ctx)
+
+  # A release source supplies both observations atomically. Sampling the
+  # checkpoint first can straddle a valid append and retire a live session.
+  @doc false
+  def current_custody?(%Decision{} = host, _checkpoint, receipt, ctx) do
+    match?(
+      {:ok, _},
+      Decision.custody(host, receipt, ctx.identity, ctx.owner_epoch, ctx.inventory_sha256)
+    )
+  end
+
+  # Module adapters have a separate exact-head verifier.
+  def current_custody?(module, checkpoint, receipt, ctx) do
+    with {:ok, %{sequence: n, sha256: sha} = head}
+         when map_size(head) == 2 and is_integer(n) and n >= 0 <- checkpoint.(),
+         true <- Recipe.digest?(sha) do
+      custody?(module, receipt, ctx.identity, ctx.owner_epoch, ctx.inventory_sha256, head) ===
+        true
+    else
+      _ -> false
+    end
+  end
 
   @doc false
   def custody?(%Decision{} = host, receipt, identity, epoch, inventory, head),

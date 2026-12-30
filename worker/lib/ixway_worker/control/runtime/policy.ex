@@ -79,12 +79,8 @@ defmodule IxwayWorker.Control.Runtime.Policy do
   def custody?(host, cfg, receipt, ctx) do
     with true <- maintained?(cfg.current.(ctx.identity, ctx.owner_epoch)),
          {:ok, %{inventory_sha256: inventory}} <- cfg.check.(),
-         true <- inventory === ctx.inventory_sha256,
-         {:ok, %{sequence: n, sha256: sha} = head}
-         when map_size(head) == 2 and is_integer(n) and n >= 0 <- cfg.checkpoint.(),
-         true <- Recipe.digest?(sha) do
-      Host.custody?(host, receipt, ctx.identity, ctx.owner_epoch, ctx.inventory_sha256, head) ===
-        true
+         true <- inventory === ctx.inventory_sha256 do
+      Host.current_custody?(host, cfg.checkpoint, receipt, ctx)
     else
       _ -> false
     end

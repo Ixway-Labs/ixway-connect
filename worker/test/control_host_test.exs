@@ -31,6 +31,8 @@ defmodule IxwayWorker.Control.HostTest do
     def profile, do: {:ok, get(:profile)}
 
     @impl true
+    def read(key) when key in [:checkpoint, :custody], do: raise("split witness read")
+
     def read(key) do
       case get(key) do
         nil ->
@@ -49,16 +51,45 @@ defmodule IxwayWorker.Control.HostTest do
     end
 
     @impl true
+    def witness do
+      Agent.get(__MODULE__, fn state ->
+        if observer = state[:observer], do: send(observer, :witness_read)
+        Map.get(state, :snapshot, {:ok, Map.take(state, [:checkpoint, :custody])})
+      end)
+    end
+
+    @impl true
     def publish(previous, next) do
       Agent.get_and_update(__MODULE__, fn state ->
         cond do
-          state.checkpoint.value != previous -> {{:error, :conflict}, state}
-          state.mode == :lost -> {{:error, :timeout}, state}
-          state.mode == :uncommitted -> {{:ok, next}, state}
-          true -> {{:ok, next}, put_in(state.checkpoint.value, next)}
+          state.checkpoint.value != previous ->
+            {{:error, :conflict}, state}
+
+          state.mode == :lost ->
+            {{:error, :timeout}, state}
+
+          state.mode == :uncommitted ->
+            {{:ok, next}, state}
+
+          state.mode == :partial ->
+            advanced = put_in(state.checkpoint.value, next)
+            {{:ok, next}, Map.put(advanced, :snapshot, {:ok, Map.take(advanced, [:checkpoint])})}
+
+          state.mode == :together ->
+            advanced = put_in(state.checkpoint.value, next)
+            {{:ok, next}, put_in(advanced.custody.value.checkpoint, next)}
+
+          true ->
+            {{:ok, next}, put_in(state.checkpoint.value, next)}
         end
       end)
     end
+  end
+
+  defmodule SplitSource do
+    defdelegate profile(), to: Local
+    defdelegate read(key), to: Local
+    defdelegate publish(previous, next), to: Local
   end
 
   setup do
@@ -432,6 +463,155 @@ defmodule IxwayWorker.Control.HostTest do
     assert refused.sequence == pending.sequence + 1
     assert {:ok, ^refused} = c.cfg.checkpoint.()
     assert [] = Journal.holds(journal)
+  end
+
+  test "a source without an atomic witness cannot be selected", c do
+    refute Host.configured?(SplitSource)
+    assert @denied == Host.for_release(SplitSource)
+    Local.put(:observer, self())
+    assert Host.custody?(c.host, c.receipt, c.id, 1, @inventory, c.head)
+    assert_received :witness_read
+    refute_received :witness_read
+    assert :ok == c.cfg.authorize.(c.task)
+    assert_received :witness_read
+    refute_received :witness_read
+  end
+
+  test "a pre-binding checkpoint remains usable without granting custody", c do
+    Local.put(:custody, nil)
+    assert {:ok, opts} = Host.provision(c.host)
+    assert {:ok, c.head} == opts[:checkpoint].()
+    refute Host.custody?(c.host, c.receipt, c.id, 1, @inventory, c.head)
+    refute Policy.custody?(c.host, c.cfg, c.receipt, c.ctx)
+    assert @unauthorized == c.cfg.authorize.(c.task)
+  end
+
+  test "both clocks and both observations expire independently", c do
+    for key <- [:checkpoint, :custody] do
+      original = Local.get(key)
+
+      for expired <- [
+            %{original | observed_at_ms: now() - 6000},
+            %{original | observed_mono_ms: mono() - 6000},
+            %{original | valid_for_ms: 100}
+          ] do
+        Local.put(key, expired)
+        refute Policy.custody?(c.host, c.cfg, c.receipt, c.ctx)
+        assert @unauthorized == c.cfg.authorize.(c.task)
+
+        if key == :checkpoint,
+          do: assert(@denied == c.cfg.checkpoint.()),
+          else: assert({:ok, c.head} == c.cfg.checkpoint.())
+      end
+
+      Local.put(key, original)
+    end
+  end
+
+  test "a malformed or partial read never supplies an authoritative checkpoint", c do
+    {:ok, pair} = Local.witness()
+    oversized = %{pair.custody | value: %{padding: String.duplicate("x", 65_536)}}
+
+    for response <- [
+          {:error, :disputed},
+          {:ok, Map.delete(pair, :custody)},
+          {:ok, Map.delete(pair, :checkpoint)},
+          {:ok, Map.put(pair, :extra, nil)},
+          {:ok, %{pair | custody: %{}}},
+          {:ok, %{pair | custody: oversized}},
+          {:ok, %{pair | checkpoint: %{pair.checkpoint | profile_sha256: @other}}},
+          {:ok, %{pair | custody: %{pair.custody | profile_sha256: @other}}}
+        ] do
+      Local.put(:snapshot, response)
+      assert @denied == c.cfg.checkpoint.()
+      assert @denied == Host.provision(c.host)
+      assert @unauthorized == c.cfg.authorize.(c.task)
+    end
+  end
+
+  test "an independent checkpoint cannot confer a different engine's authority", c do
+    original = Local.get(:custody)
+
+    for change <- [
+          %{checkpoint: %{c.head | sha256: @other}},
+          %{checkpoint: %{c.head | sequence: c.head.sequence + 1}},
+          %{inventory_sha256: @other},
+          %{plan_sha256: @other},
+          %{identity: Map.put(c.id, "resource_id", "other")},
+          %{receipt: Map.put(c.receipt, "channel_sha256", @owner)},
+          %{owner_epoch: 2},
+          %{exclusive_engine: false},
+          %{unexpected: true}
+        ] do
+      Local.change(:custody, change)
+      assert {:ok, c.head} == c.cfg.checkpoint.()
+      refute Host.custody?(c.host, c.receipt, c.id, 1, @inventory, c.head)
+      assert @unauthorized == c.cfg.authorize.(c.task)
+      Local.put(:custody, original)
+    end
+
+    assert :ok == c.cfg.authorize.(c.task)
+    Local.change(:owner, %{consent: false})
+    refute Policy.custody?(c.host, c.cfg, c.receipt, c.ctx)
+    assert @unauthorized == c.cfg.authorize.(c.task)
+  end
+
+  test "a partially published checkpoint cannot advance the writer or authorize a task", c do
+    next = %{sequence: c.head.sequence + 1, sha256: @other}
+    Local.put(:mode, :partial)
+    assert {:error, :unconfirmed} == c.cfg.publish.(next)
+    assert @denied == c.cfg.checkpoint.()
+    assert @unauthorized == c.cfg.authorize.(c.task)
+    Agent.update(Local, &Map.delete(&1, :snapshot))
+    assert {:ok, next} == c.cfg.checkpoint.()
+    assert @unauthorized == c.cfg.authorize.(c.task)
+    later = %{sequence: next.sequence + 1, sha256: @owner}
+    assert {:error, :unconfirmed} == c.cfg.publish.(later)
+  end
+
+  test "a committed transition during live review uses one fresh custody snapshot", c do
+    Local.put(:mode, :together)
+
+    journal =
+      JournalFixture.open(%{directory: c.profile.journal_dir},
+        publish: c.cfg.publish,
+        authorize: c.cfg.authorize,
+        clock: fn -> {now(), mono()} end
+      )
+
+    observer = self()
+
+    cfg = %{
+      c.cfg
+      | check: fn ->
+          result = c.cfg.check.()
+          send(observer, {:checked, self()})
+
+          receive do
+            :continue -> result
+          after
+            2000 -> :error
+          end
+        end,
+        checkpoint: fn ->
+          send(observer, :split_read)
+          c.cfg.checkpoint.()
+        end
+    }
+
+    assert Policy.custody?(c.host, c.cfg, c.receipt, c.ctx)
+    reader = Task.async(fn -> Policy.custody?(c.host, cfg, c.receipt, c.ctx) end)
+    assert_receive {:checked, pid}, 1000
+    JournalFixture.activate(journal, c.task)
+    send(pid, :continue)
+    assert Task.await(reader)
+    refute_received :split_read
+    assert {:ok, active} = Journal.checkpoint(journal)
+    assert active.sequence == c.head.sequence + 1
+    assert {:ok, ^active} = c.cfg.checkpoint.()
+    refute Host.custody?(c.host, c.receipt, c.id, 1, @inventory, c.head)
+    assert Host.custody?(c.host, c.receipt, c.id, 1, @inventory, active)
+    assert :ok == c.cfg.authorize.(c.task)
   end
 
   test "a fork of the witnessed head cannot be used as the next predecessor", c do

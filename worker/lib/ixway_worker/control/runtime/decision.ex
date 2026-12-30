@@ -111,15 +111,19 @@ defmodule IxwayWorker.Control.Runtime.Decision do
   defp decide(host, receipt, op, %{phase: :bound} = ctx) when op in [:sample, :resume],
     do: Records.activation(host, receipt, ctx, op)
 
-  def custody?(host, receipt, id, epoch, inventory, head) do
+  def custody?(host, receipt, id, epoch, inventory, head),
+    do: custody(host, receipt, id, epoch, inventory) === {:ok, head}
+
+  @doc false
+  def custody(host, receipt, id, epoch, inventory) do
     Input.run(
       fn ->
         binding = Records.deployment(host, receipt).binding
         true = binding.identity === id and binding.owner_epoch === epoch
         true = binding.inventory_sha256 === inventory
-        Records.witness(host, receipt, binding, head)
+        Records.witness(host, receipt, binding)
       end,
-      false
+      @deny
     )
   end
 
@@ -127,7 +131,7 @@ defmodule IxwayWorker.Control.Runtime.Decision do
     receipt = Records.session(host)
     %{binding: binding, resident_bytes: size} = Records.deployment(host, receipt)
     true = binding.identity === id and binding.owner_epoch === epoch
-    true = Records.witness(host, receipt, binding, Records.checkpoint(host))
+    {:ok, _head} = Records.witness(host, receipt, binding)
     {facts, reason, _} = Records.capacity(host, binding.inventory_sha256)
 
     if reason == :idle do

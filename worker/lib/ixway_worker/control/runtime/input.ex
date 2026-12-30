@@ -67,19 +67,46 @@ defmodule IxwayWorker.Control.Runtime.Input do
   def read(host, key), do: observation(host, key).value
 
   # Leave enough lifetime for the entire bounded decision to finish.
-  def observation(%{source: source, digest: digest}, key) do
-    {:ok,
-     %{
-       profile_sha256: ^digest,
-       observed_at_ms: wall,
-       observed_mono_ms: tick,
-       valid_for_ms: life,
-       value: value
-     } = record} = source.read(key)
+  def observation(host, key) do
+    {:ok, record} = host.source.read(key)
+    validate(host, record)
+  end
+
+  # Before binding and during publication the checkpoint must be usable
+  # on its own. A serving check additionally validates the original
+  # custody observation from this same read, with its own expiry.
+  def witness(host, need) do
+    {:ok, %{checkpoint: checkpoint, custody: custody} = pair} = host.source.witness()
+    true = map_size(pair) == 2 and bounded?(pair)
+    head = validate(host, checkpoint).value
+
+    case need do
+      :checkpoint ->
+        unless is_nil(custody), do: envelope(host, custody)
+        head
+
+      :custody ->
+        {head, validate(host, custody).value}
+    end
+  end
+
+  defp validate(host, record) do
+    %{observed_at_ms: wall, observed_mono_ms: tick, valid_for_ms: life} = envelope(host, record)
+    true = fresh?(now() - wall, life) and fresh?(mono() - tick, life)
+    record
+  end
+
+  defp envelope(%{digest: digest}, record) do
+    %{
+      profile_sha256: ^digest,
+      observed_at_ms: wall,
+      observed_mono_ms: tick,
+      valid_for_ms: life,
+      value: value
+    } = record
 
     true = map_size(record) == 5 and bounded?(record) and is_map(value)
     true = life in 1..5000 and is_integer(wall) and wall > 0 and is_integer(tick)
-    true = fresh?(now() - wall, life) and fresh?(mono() - tick, life)
     record
   end
 

@@ -168,18 +168,19 @@ defmodule IxwayWorker.Control.Runtime.Records do
     :ok
   end
 
-  def checkpoint(host), do: head(Input.read(host, :checkpoint))
+  def checkpoint(host), do: head(Input.witness(host, :checkpoint))
 
   def head(%{sequence: n, sha256: sha} = head) when map_size(head) == 2 and n in 0..@safe do
     true = Recipe.digest?(sha)
     head
   end
 
-  def witness(host, receipt, binding, head) do
-    ^head = checkpoint(host)
+  def witness(host, receipt, binding) do
+    {checkpoint, custody} = Input.witness(host, :custody)
+    head = head(checkpoint)
     expected = Map.merge(binding, %{receipt: receipt, checkpoint: head, exclusive_engine: true})
-    ^expected = Input.read(host, :custody)
-    true
+    ^expected = custody
+    {:ok, head}
   end
 
   def drained?(host) do

@@ -13,6 +13,12 @@ defmodule IxwayWorker.Control.Runtime.Source do
   A physical outcome must come from independent engine evidence. A parent
   request, HTTP reply, socket, PID or self-reported status cannot supply it.
 
+  Return the independent checkpoint and custody observations together
+  from one atomic read of the protected store in witness/0. Never derive
+  one from the other. Each keeps its own original clocks and lifetime.
+  A checkpoint may exist before custody does. Return custody: nil then.
+  A missing, partial or stale custody proof cannot authorize any work.
+
   Keep these bounded callbacks local. Never call into the controller,
   journal, a database or the network. Only publish/2 may mutate anything.
   It must fence the predecessor and durably commit exactly the proposed
@@ -42,8 +48,6 @@ defmodule IxwayWorker.Control.Runtime.Source do
           | :capacity
           | :deployment
           | :activation
-          | :checkpoint
-          | :custody
           | :drain
           | {:task, String.t()}
           | {:physical, String.t()}
@@ -54,6 +58,8 @@ defmodule IxwayWorker.Control.Runtime.Source do
           valid_for_ms: 1..5000,
           value: map()
         }
+  @type witness :: %{checkpoint: observation(), custody: observation() | nil}
+  @callback witness() :: {:ok, witness()} | failure()
   @callback profile() :: {:ok, profile()} | failure()
   @callback read(key()) :: {:ok, observation()} | failure()
   @callback publish(Journal.checkpoint(), Journal.checkpoint()) ::
