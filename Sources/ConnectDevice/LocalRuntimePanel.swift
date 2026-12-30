@@ -40,10 +40,13 @@ struct LocalRuntimePanel: View {
       .padding(6)
     }
     .onDisappear { inspection.clear() }
-    .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) {
+    .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification))
+    {
       _ in inspection.clear()
     }
-    .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.willSleepNotification)) {
+    .onReceive(
+      NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.willSleepNotification)
+    ) {
       _ in inspection.clear()
     }
     .onReceive(NotificationCenter.default.publisher(for: .NSSystemClockDidChange)) { _ in

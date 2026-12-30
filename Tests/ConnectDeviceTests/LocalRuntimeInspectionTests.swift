@@ -6,7 +6,8 @@ import Testing
 
 @MainActor struct LocalRuntimeInspectionTests {
   // The actual parser reads these in-memory replies. No listener or runtime.
-  private func sample(version: String = "1.2.3", empty: Bool = false) async throws -> OllamaPreview {
+  private func sample(version: String = "1.2.3", empty: Bool = false) async throws -> OllamaPreview
+  {
     try await OllamaPreview.inspect { query in
       let a = String(repeating: "a", count: 64)
       let b = String(repeating: "b", count: 64)
