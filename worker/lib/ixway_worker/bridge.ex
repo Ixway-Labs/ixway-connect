@@ -115,7 +115,9 @@ defmodule IxwayWorker.Bridge do
 
   # The control lane may already have cancelled or withdrawn this
   # reservation while its data stream was being accepted.
-  defp pending(ticket) do
+  @doc false
+  @spec pending(Journal.ticket()) :: :ok | {:error, :not_authorized}
+  def pending(ticket) do
     {:ok, digest} = Wire.digest(ticket.assignment)
 
     query = %{

@@ -76,9 +76,9 @@ defmodule IxwayWorker.Attachment.Probe do
     end
   end
 
-  def resident(port, check) do
+  def resident(port, check, timeout \\ 1500) when timeout in 1..1500 do
     with {:ok, %{"models" => [%{"context_length" => ctx, "size" => size} = item]}} <-
-           request(port, :running, check),
+           request(port, :running, check, timeout),
          true <-
            ctx === @recipe.context_tokens and pinned?(item) and is_integer(size) and size > 0 do
       {:ok, size}
@@ -110,6 +110,10 @@ defmodule IxwayWorker.Attachment.Probe do
 
   defp request(port, action, check) do
     timeout = if action == :load, do: @recipe.deadline_ms, else: 1500
+    request(port, action, check, timeout)
+  end
+
+  defp request(port, action, check, timeout) do
     stop = mono() + timeout
 
     case :gen_tcp.connect(
@@ -120,15 +124,16 @@ defmodule IxwayWorker.Attachment.Probe do
              active: false,
              packet: :raw,
              buffer: 8192,
-             send_timeout: 500,
+             send_timeout: min(timeout, 500),
              send_timeout_close: true
            ],
-           500
+           min(timeout, 500)
          ) do
       {:ok, socket} ->
         try do
           with {:ok, peer} <- socket(port, socket),
                :ok <- check.(peer),
+               true <- mono() < stop,
                :ok <- :gen_tcp.send(socket, message(action, port)),
                {:ok, bytes} <- receive_body(socket, stop, <<>>),
                do: decode(bytes)

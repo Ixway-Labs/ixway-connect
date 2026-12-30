@@ -76,6 +76,35 @@ defmodule IxwayWorker.Controller.Admission do
 
   def valid?(worker, rev), do: revision(worker) == rev and not retired?(worker)
 
+  def resident?(runtime, %{"fence" => %{"runtime_boot_id" => boot}}) do
+    match?({:ok, %{phase: :bound, runtime_boot_id: ^boot}}, Attachment.status(runtime))
+  end
+
+  # Run one local residency check only after the journal has granted the
+  # slot. Never block the journal on a probe or probe for a duplicate or
+  # occupied slot. The stream cannot transfer a request until we return.
+  defp admit(worker, runtime, bridge, assignment) do
+    rev = revision(worker)
+
+    with {:ok, handle} <- Bridge.admit(bridge, assignment) do
+      resident = resident?(runtime, assignment["identity"])
+
+      if resident and Bridge.authorize(handle) == :ok and Bridge.pending(handle.ticket) == :ok and
+           valid?(worker, rev) and Bridge.remaining(handle) > 0 do
+        {:ok, handle}
+      else
+        case Journal.refuse(handle.ticket, :unavailable) do
+          {:ok, %{"execution" => "refused_before_start"}} ->
+            if not resident and valid?(worker, rev), do: withdraw(worker, :missing_signal)
+            {:error, :unavailable}
+
+          _ ->
+            {:error, :uncertain}
+        end
+      end
+    end
+  end
+
   def callbacks(state, id, epoch, port) do
     %{worker: worker, runtime: runtime, journal: journal, cfg: cfg} = state
     authorize = &authorize(worker, cfg.authorize, &1)
@@ -101,7 +130,7 @@ defmodule IxwayWorker.Controller.Admission do
            ) do
       {:ok,
        [
-         admit: &Bridge.admit(bridge, &1),
+         admit: &admit(worker, runtime, bridge, &1),
          serve: &Bridge.serve/2,
          reconcile: &Bridge.reconcile(bridge, &1, &2)
        ]}

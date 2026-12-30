@@ -3,7 +3,7 @@ Code.require_file("journal_helper.exs", __DIR__)
 defmodule IxwayWorker.Control.HostTest do
   use ExUnit.Case, async: false
 
-  alias IxwayWorker.{Journal, JournalFixture}
+  alias IxwayWorker.{Controller, Journal, JournalFixture}
   alias IxwayWorker.Attachment.{Plan, Recipe}
   alias IxwayWorker.Control.{Identity, Runtime, Session}
   alias IxwayWorker.Control.Runtime.{Decision, Host, Input, Policy, Release}
@@ -707,11 +707,42 @@ defmodule IxwayWorker.Control.HostTest do
     @impl true
     def init(state), do: {:ok, state}
     @impl true
+    def handle_call(:status, _, %{phase: :bound} = state) do
+      case Local.get(:probe) do
+        {:hold, observer} ->
+          send(observer, {:checking_residency, self()})
+
+          receive do
+            :resident -> {:reply, {:ok, state}, state}
+            :absent -> {:reply, {:error, :unverified_residency}, state}
+          after
+            1500 -> {:reply, {:error, :timeout}, state}
+          end
+
+        :absent ->
+          {:reply, {:error, :unverified_residency}, state}
+
+        _ ->
+          {:reply, {:ok, state}, state}
+      end
+    end
+
     def handle_call(op, _, state) when op in [:doctor, :status],
       do: {:reply, {:ok, state}, state}
 
     def handle_call({:bind, id}, _, %{identity: id} = state),
       do: {:reply, :ok, %{state | phase: :bound}}
+
+    # Permit a single synthetic reservation. There is no engine socket.
+    def handle_call(
+          {:authorize, %{"identity" => id} = assignment},
+          _,
+          %{phase: :bound, identity: id} = state
+        ) do
+      if assignment === Local.get(:authorized_request),
+        do: {:reply, :ok, state},
+        else: {:reply, {:error, :disabled}, state}
+    end
 
     def handle_call(:disconnect, _, state), do: {:reply, :ok, state}
     def handle_call(_, _, state), do: {:reply, {:error, :disabled}, state}
@@ -728,6 +759,16 @@ defmodule IxwayWorker.Control.HostTest do
         :refuse -> "refused"
       after
         2200 -> "refused"
+      end
+    end
+
+    def handle_call({"availability", {tag, _}, report}, %{assigns: {observer, _, tag}}) do
+      if Local.get(:reports) == :observe do
+        send(observer, {:publication, report})
+        "recorded"
+      else
+        send(observer, :unexpected_publication)
+        "refused"
       end
     end
 
@@ -916,5 +957,192 @@ defmodule IxwayWorker.Control.HostTest do
     refute_received {:bound, {:ok, _}}
     refute_received :unexpected_publication
     assert {:ok, c.head} == Journal.inspect_head(c.profile.journal_dir)
+  end
+
+  defp offered(c) do
+    {task, worker, pending} = dial(c)
+    send(pending, :confirm)
+    assert_receive {:bound, {:ok, %{}}}, 2000
+    Local.put(:reports, :observe)
+    Local.put(:mode, :together)
+    assert :ok = Controller.report(worker, report(c.id, now()), :manual)
+    assert_receive {:publication, %{"available" => true}}
+    assert {:ok, %{available?: true}} = Controller.status(worker)
+    {task, worker}
+  end
+
+  test "residency loss closes the gate without blocking negative reports", c do
+    {task, worker} = offered(c)
+
+    Local.put(:probe, :absent)
+    sample = %{report(c.id, now()) | "sequence" => 2}
+    assert {:error, :unavailable} = Controller.report(worker, sample, :sample)
+    refute_received {:publication, _}
+    assert {:ok, %{available?: false, fresh?: false}} = Controller.status(worker)
+    denied = %{report(c.id, now()) | "reason" => "paused", "available" => false, "sequence" => 3}
+    assert :ok = Controller.report(worker, denied, :sample)
+    assert_receive {:publication, %{"available" => false}}
+    assert {:ok, []} = Controller.holds(worker)
+    send(task.pid, :finish)
+    Task.await(task)
+  end
+
+  test "an absent model never resolves an outstanding physical hold", c do
+    {task, worker} = offered(c)
+    journal = :sys.get_state(worker.pid).journal
+    Local.put(:authorized_request, c.task)
+    {owner, _} = JournalFixture.execute(journal, c.task)
+    assert_receive {:running, ^owner, _}
+    assert {:ok, %{fresh?: true, available?: false, held?: true}} = Controller.status(worker)
+    assert :ok = Controller.report(worker, %{report(c.id, now()) | "sequence" => 2}, :sample)
+    assert_receive {:publication, %{"available" => true}}
+    Local.put(:probe, :absent)
+    assert {:ok, %{fresh?: false, available?: false, held?: true}} = Controller.status(worker)
+    assert_receive {:cancel, ^owner, _}
+    assert Journal.holds(journal) == [JournalFixture.query(c.task)]
+    assert %{"execution" => "unknown"} = JournalFixture.status(journal, c.task)
+    JournalFixture.finish(owner, :cancelled)
+    assert [] == Journal.holds(journal)
+    send(task.pid, :finish)
+    Task.await(task)
+  end
+
+  for mode <- [:withdrawal, :report] do
+    test "a late sample cannot change a drained #{mode} when residency is unavailable", c do
+      late_sample(c, unquote(mode))
+    end
+  end
+
+  defp late_sample(c, mode) do
+    {task, worker} = offered(c)
+
+    if mode == :withdrawal do
+      assert :ok = Controller.withdraw(worker, :draining)
+    else
+      denied = %{
+        report(c.id, now())
+        | "reason" => "draining",
+          "available" => false,
+          "sequence" => 2
+      }
+
+      assert :ok = Controller.report(worker, denied, :sample)
+      assert_receive {:publication, %{"available" => false}}
+    end
+
+    Local.put(:probe, :absent)
+    sample = %{report(c.id, now()) | "sequence" => 3}
+    assert {:error, :resume_required} = Controller.report(worker, sample, :sample)
+
+    assert {:ok, %{fresh?: false, available?: false, reason: :draining}} =
+             Controller.status(worker)
+
+    refute_received {:publication, _}
+    send(task.pid, :finish)
+    Task.await(task)
+  end
+
+  defp admission(worker, id) do
+    state = :sys.get_state(worker.pid)
+    {_, port} = state.plan.endpoint
+    {:ok, callbacks} = Controller.Admission.callbacks(state, id, 1, port)
+    {callbacks[:admit], state.journal}
+  end
+
+  for result <- [:absent, :paused, :expired, :cancelled, :ready] do
+    test "recheck a waiting admission after the local probe, result #{result}", c do
+      delayed_admission(c, unquote(result))
+    end
+  end
+
+  defp delayed_admission(c, result) do
+    {task, worker} = offered(c)
+    {admit, journal} = admission(worker, c.id)
+
+    assignment =
+      if result == :expired do
+        short = %{c.task | "deadline_ms" => now() + 300}
+        {:ok, digest} = Wire.digest(short)
+        decision = Local.get({:task, c.digest})
+        Local.put({:task, digest}, put_in(decision.value.assignment_sha256, digest))
+        short
+      else
+        c.task
+      end
+
+    Local.put(:authorized_request, assignment)
+    Local.put(:probe, {:hold, self()})
+
+    waiting =
+      Task.async(fn ->
+        case admit.(assignment) do
+          {:ok, handle} ->
+            # The only positive control stops before any physical handoff.
+            assert {:ok, %{"execution" => "refused_before_start"}} =
+                     Journal.refuse(handle.ticket, :unavailable)
+
+            :accepted
+
+          {:error, _} = error ->
+            error
+        end
+      end)
+
+    assert_receive {:checking_residency, observer}, 1000
+    assert Journal.holds(journal) == [JournalFixture.query(assignment)]
+    assert {:error, :duplicate} = admit.(assignment)
+    assert {:error, :capacity} = admit.(JournalFixture.next(assignment))
+    refute_received {:checking_residency, _}
+    if result == :paused, do: assert(:ok = Controller.withdraw(worker, :paused))
+    if result == :expired, do: JournalFixture.wait(fn -> Journal.holds(journal) == [] end)
+
+    if result == :cancelled do
+      assert {:ok, %{"reason" => "cancel_requested"}} =
+               Journal.reconcile(journal, :cancel, JournalFixture.query(assignment))
+    end
+
+    assert Task.yield(waiting, 0) == nil
+    send(observer, if(result == :absent, do: :absent, else: :resident))
+    outcome = Task.await(waiting)
+
+    if result == :ready,
+      do: assert(outcome == :accepted),
+      else: assert(match?({:error, _}, outcome))
+
+    if result == :absent do
+      Local.put(:probe, :ready)
+      assert {:ok, %{fresh?: false, available?: false}} = Controller.status(worker)
+    end
+
+    assert [] == Journal.holds(journal)
+    assert %{"execution" => "refused_before_start"} = JournalFixture.status(journal, assignment)
+    refute_received {:publication, _}
+    refute_received {:checking_residency, _}
+    send(task.pid, :finish)
+    Task.await(task)
+  end
+
+  for {withdrawal, result} <- [paused: :absent, draining: :resident] do
+    test "preserve #{withdrawal} when the delayed probe reports #{result}", c do
+      {task, worker, pending} = dial(c)
+      send(pending, :confirm)
+      assert_receive {:bound, {:ok, %{}}}, 2000
+      Local.put(:probe, {:hold, self()})
+      Local.put(:mode, :together)
+      waiting = Task.async(fn -> Controller.report(worker, report(c.id, now()), :manual) end)
+      assert_receive {:checking_residency, observer}, 1500
+      reason = unquote(withdrawal)
+      assert :ok = Controller.withdraw(worker, reason)
+      assert Task.yield(waiting, 0) == nil
+      send(observer, unquote(result))
+      assert {:error, :withdrawn} = Task.await(waiting)
+
+      assert {:ok, %{fresh?: false, available?: false, reason: ^reason}} =
+               Controller.status(worker)
+
+      refute_received :unexpected_publication
+      send(task.pid, :finish)
+      Task.await(task)
+    end
   end
 end

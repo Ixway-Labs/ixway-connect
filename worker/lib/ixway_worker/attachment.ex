@@ -18,6 +18,10 @@ defmodule IxwayWorker.Attachment do
   use GenServer, restart: :temporary
   alias IxwayWorker.Attachment.{Files, Native, Plan, Probe, Recipe}
 
+  # A positive refresh shares the serial owner with local handoff checks.
+  # A slow inventory read must not consume the whole authorization budget.
+  @refresh_ms 400
+
   @type failure :: {:error, atom()}
   @type owner :: GenServer.server()
 
@@ -72,7 +76,7 @@ defmodule IxwayWorker.Attachment do
   def seal_diagnostic(owner, digest, boot, socket),
     do: call(owner, {:seal_diagnostic, digest, boot, socket}, 3000)
 
-  @doc "Current ownership and observed incarnation, with no credentials or inference grant."
+  @doc "Check the child and, for a bound deployment, its exact current residency."
   @spec status(owner()) :: {:ok, map()} | failure()
   def status(owner), do: call(owner, :status)
 
@@ -193,9 +197,16 @@ defmodule IxwayWorker.Attachment do
   end
 
   def handle_call(:status, _, s) do
-    if s.phase in [:started, :loaded, :bound] and not Native.current?(s.child),
-      do: report(withhold(s)),
-      else: report(s)
+    cond do
+      s.phase in [:started, :loaded, :bound] and not Native.current?(s.child) ->
+        report(withhold(s))
+
+      s.phase == :bound and not match?({:ok, _}, resident(s, @refresh_ms)) ->
+        deny(s, :unverified_residency)
+
+      true ->
+        report(s)
+    end
   end
 
   def handle_call(:doctor, _, s), do: diagnostic(s)
@@ -297,10 +308,12 @@ defmodule IxwayWorker.Attachment do
   defp checked(%{phase: :started} = s), do: Probe.empty(s.cfg.port, check(s))
   defp checked(s), do: if(match?({:ok, _}, resident(s)), do: :ok, else: :error)
 
-  defp resident(s) do
-    with {:ok, size} <- Probe.resident(s.cfg.port, check(s)),
+  defp resident(%{size: size} = s, timeout \\ 1500) do
+    with {:ok, ^size} <- Probe.resident(s.cfg.port, check(s), timeout),
          :ok <- Plan.guard(s.cfg, {:loaded, size}) do
       {:ok, size}
+    else
+      _ -> {:error, :unverified_residency}
     end
   end
 

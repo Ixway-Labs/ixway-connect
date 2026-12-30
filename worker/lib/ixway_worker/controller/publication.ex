@@ -1,7 +1,7 @@
 defmodule IxwayWorker.Controller.Publication do
   @moduledoc false
 
-  alias IxwayWorker.{Attachment, Channel, Journal, Recovery, Transport.Wire}
+  alias IxwayWorker.{Channel, Journal, Recovery, Transport.Wire}
   alias IxwayWorker.Controller.Admission
 
   def report(state, report, mode, revision) do
@@ -21,7 +21,7 @@ defmodule IxwayWorker.Controller.Publication do
         {:error, :invalid_report}
     end
   catch
-    _, _ -> unavailable(state)
+    _, _ -> unavailable(state, revision)
   end
 
   # A denial is local first. Acknowledgement of a negative report is not
@@ -39,8 +39,10 @@ defmodule IxwayWorker.Controller.Publication do
   defp publish(%{status_only: true}, _, _, _), do: {:error, :status_only}
 
   defp publish(state, report, mode, rev) do
-    with true <- bound?(state),
+    with :ok <- refreshable(state, mode),
+         true <- Admission.resident?(state.runtime, state.identity),
          {:ok, link} <- Channel.link(state.channel),
+         true <- Admission.valid?(state.worker, rev),
          :ok <- open(state, link, report, mode, rev) do
       with true <- Admission.valid?(state.worker, rev),
            :ok <- Channel.report(link, report),
@@ -50,19 +52,22 @@ defmodule IxwayWorker.Controller.Publication do
         :ets.insert(state.worker.table, {:pair, link, rev})
         :ok
       else
-        _ ->
-          if Admission.valid?(state.worker, rev) do
-            unavailable(state)
-          else
-            {:error, :withdrawn}
-          end
+        _ -> unavailable(state, rev)
       end
     else
-      false -> unavailable(state)
-      {:error, :unavailable} -> unavailable(state)
+      false -> unavailable(state, rev)
+      {:error, :unavailable} -> unavailable(state, rev)
       error -> error
     end
   end
+
+  # Check before the probe too. A delayed sample after a negative report or
+  # withdrawal must not change a drain to a cancellation on probe failure.
+  defp refreshable(state, :sample) do
+    if Recovery.status(state.gate).fresh?, do: :ok, else: {:error, :resume_required}
+  end
+
+  defp refreshable(_, _), do: :ok
 
   defp open(state, link, report, :sample, rev) do
     case :ets.lookup(state.worker.table, :pair) do
@@ -90,13 +95,21 @@ defmodule IxwayWorker.Controller.Publication do
     {:error, :unavailable}
   end
 
+  # A pause or drain can invalidate the report during a loopback probe.
+  # Never let that delayed result reopen the gate or turn a drain into a cancel.
+  defp unavailable(state, rev) do
+    if Admission.valid?(state.worker, rev), do: unavailable(state), else: {:error, :withdrawn}
+  end
+
   def status(state) do
-    current = if state.gate, do: Recovery.status(state.gate), else: %{}
+    initial = if state.gate, do: Recovery.status(state.gate), else: %{}
+    resident = initial[:fresh?] == true and Admission.resident?(state.runtime, state.identity)
+    current = if initial[:fresh?] == true, do: Recovery.status(state.gate), else: initial
     link = if state.gate, do: Channel.link(state.channel)
     connected = match?({:ok, _}, link)
     holds = Journal.holds(state.journal)
     held = holds != []
-    fresh = current[:fresh?] == true and published?(state.worker, link) and bound?(state)
+    fresh = resident and current[:fresh?] == true and published?(state.worker, link)
     if current[:fresh?] == true and not fresh, do: invalidate_pair(state)
 
     {reason, step} =
@@ -122,16 +135,6 @@ defmodule IxwayWorker.Controller.Publication do
        reason: reason,
        next_step: step
      }}
-  end
-
-  defp bound?(state) do
-    case Attachment.status(state.runtime) do
-      {:ok, %{phase: :bound, runtime_boot_id: boot}} ->
-        boot == state.identity["fence"]["runtime_boot_id"]
-
-      _ ->
-        false
-    end
   end
 
   defp invalidate_pair(state) do

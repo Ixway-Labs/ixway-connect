@@ -342,8 +342,7 @@ defmodule IxwayWorker.AttachmentTest do
     }
   end
 
-  defp responses(documents, run) do
-    {l, port} = listener()
+  defp responses(documents, run, {l, port} \\ listener()) do
     parent = self()
 
     task =
@@ -442,5 +441,148 @@ defmodule IxwayWorker.AttachmentTest do
     assert {:error, :closed} = :gen_tcp.recv(fd, 0, 500)
     :gen_tcp.close(fd)
     :gen_tcp.close(l)
+  end
+
+  # Exercise the real loopback and attachment checks. Only the helper's
+  # answers to CURRENT and SOCKET are synthetic. No engine is launched.
+  defp identity do
+    @identity
+    |> put_in(["fence", "runtime_boot_id"], "boot")
+    |> Map.put("evidence_sha256", @sha)
+  end
+
+  defp owned(c, port, phase) do
+    child =
+      Port.open({:spawn_executable, ~c"/bin/sh"}, [
+        :binary,
+        :use_stdio,
+        line: 96,
+        env: Enum.map(System.get_env(), fn {name, _} -> {String.to_charlist(name), false} end),
+        args: [
+          ~c"-c",
+          ~c"while read -r op arg; do case $op in CURRENT|SOCKET) echo OK;; *) exit 1;; esac; done"
+        ]
+      ])
+
+    %{
+      cfg: %{c.cfg | port: port},
+      sha: c.plan.sha256,
+      phase: phase,
+      child: child,
+      boot: "boot",
+      identity: if(phase == :bound, do: identity()),
+      size: item()["size"]
+    }
+  end
+
+  defp observe(c, models, phase, operation) do
+    result =
+      responses([%{"models" => models}], fn port, _ ->
+        state = owned(c, port, phase)
+
+        try do
+          {:reply, reply, _} = Attachment.handle_call(operation, nil, state)
+          reply
+        after
+          Port.close(state.child)
+        end
+      end)
+
+    assert_receive {:probe, _, "GET /api/ps HTTP/1.1" <> _}
+    result
+  end
+
+  test "binding refuses resident size drift even when the changed size fits the budget", c do
+    id = identity()
+
+    assert :ok = observe(c, [item()], :loaded, {:bind, id})
+
+    for size <- [481_999_999, 482_000_001] do
+      assert {:error, :binding_refused} =
+               observe(c, [%{item() | "size" => size}], :loaded, {:bind, id})
+    end
+  end
+
+  test "a live child alone cannot advertise an evicted or changed model", c do
+    assert {:ok, %{phase: :bound, resident_bytes: 482_000_000}} =
+             observe(c, [item()], :bound, :status)
+
+    for models <- [[], [%{item() | "size" => 481_999_999}], [item(), item()]] do
+      assert {:error, :unverified_residency} = observe(c, models, :bound, :status)
+    end
+  end
+
+  test "a stalled local model check cannot leave the child available", c do
+    {listener, port} = listener()
+
+    probe =
+      Task.async(fn ->
+        state = owned(c, port, :bound)
+
+        try do
+          Attachment.handle_call(:status, nil, state)
+        after
+          Port.close(state.child)
+        end
+      end)
+
+    assert {:ok, fd} = :gen_tcp.accept(listener, 2000)
+    assert {:ok, "GET /api/ps " <> _} = :gen_tcp.recv(fd, 0, 500)
+    # Withhold the reply. A refresh must abandon its socket well before
+    # the longer 1.5 second diagnostic timeout, even with a live child.
+    assert {:error, :closed} = :gen_tcp.recv(fd, 0, 1000)
+    assert {:reply, {:error, :unverified_residency}, _} = Task.await(probe)
+    :gen_tcp.close(fd)
+    :gen_tcp.close(listener)
+  end
+
+  test "a residency request whose ownership check used its budget sends no bytes" do
+    {listener, port} = listener()
+    delayed = fn _ -> Process.sleep(75) end
+    assert {:error, :unverified_residency} = Probe.resident(port, delayed, 50)
+    assert {:ok, fd} = :gen_tcp.accept(listener, 500)
+    assert {:error, :closed} = :gen_tcp.recv(fd, 0, 500)
+    :gen_tcp.close(fd)
+    :gen_tcp.close(listener)
+  end
+
+  test "the final socket check rejects eviction and size drift before writing a turn", c do
+    for models <- [[item()], [], [%{item() | "size" => 482_000_001}]] do
+      {listener, port} = listener()
+      {:ok, socket} = :gen_tcp.connect(@ip, port, [:binary, active: false])
+      {:ok, server} = :gen_tcp.accept(listener, 500)
+      state = owned(c, port, :bound)
+
+      request = %{
+        "schema_version" => 2,
+        "identity" => state.identity,
+        "operation" => "chat_completions",
+        "session_id" => "s",
+        "turn_id" => "turn",
+        "attempt_id" => "attempt",
+        "owner_epoch" => 1,
+        "max_request_bytes" => 512,
+        "max_response_bytes" => 32768,
+        "max_output_tokens" => 16,
+        "deadline_ms" => System.system_time(:millisecond) + 12_000
+      }
+
+      try do
+        verify = fn _, _ -> Attachment.handle_call({:verify, request, socket}, nil, state) end
+        expected = if models == [item()], do: :ok, else: {:error, :handoff_refused}
+
+        assert {:reply, ^expected, _} =
+                 responses([%{"models" => models}], verify, {listener, port})
+
+        assert_receive {:probe, _, "GET /api/ps HTTP/1.1" <> _}
+        :gen_tcp.close(socket)
+        assert {:error, :closed} = :gen_tcp.recv(server, 0, 500)
+      after
+        Port.close(state.child)
+        :gen_tcp.close(socket)
+        :gen_tcp.close(server)
+        :gen_tcp.close(listener)
+      end
+    end
   end
 end
