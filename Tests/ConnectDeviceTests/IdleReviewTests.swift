@@ -15,6 +15,9 @@ private final class IdleSite: IdleRuntimeReview, @unchecked Sendable {
   private var confirmation: IdleConfirmation?
   private let boot = UUID()
   private var reports = [Bool]()
+  private var expiries = [Int64]()
+  var publishedUntil: [Int64] { lock.withLock { expiries } }
+  var authorizedUntil: Int64? { lock.withLock { confirmation?.validUntilMS } }
   private var delayed = 0
   private var withdrawals = [DeviceWithdrawal]()
   private var strict = false
@@ -82,6 +85,12 @@ private final class IdleSite: IdleRuntimeReview, @unchecked Sendable {
   func publish(_ sample: ReportBundle, plan: RuntimePlan, identity: Data, manual: Bool) -> Bool {
     lock.withLock {
       reports.append(manual)
+      guard let bytes = sample.availability,
+        let report = try? JSONSerialization.jsonObject(with: bytes) as? [String: Any],
+        let observed = integer(report["observed_at_ms"]),
+        let lifetime = integer(report["valid_for_ms"]), lifetime > 0
+      else { return false }
+      expiries.append(observed + lifetime)
       return confirmation?.identitySHA256 == sha256(identity)
         && sample.reason == .idle && sample.availability != nil
     }
@@ -455,6 +464,30 @@ private func idleChoices(activate: Bool = true) -> IdleChoices {
     #expect(!handoff.allowsNewWork(identity: identity))
     d.stop()
   }
+}
+
+@Test @MainActor func postBootConsentShortensTheActualAvailabilityBytes() async throws {
+  let site = IdleSite()
+  let (scene, handoff, plan) = try await idleScenario(site)
+  let d = scene.device
+  d.queueRuntime(plan, choices: idleChoices())
+  scene.readings.idle = true
+  d.check()
+  try await scene.waitFor { site.pending != nil }
+  _ = try await approveBoot(site, scene, handoff, plan, validForMS: 4_000)
+  let limit = try #require(site.authorizedUntil)
+  try await scene.waitFor { d.idleStage == .offered || !d.active }
+  try #require(handoff.state == .offering)
+  let first = try #require(site.publishedUntil.first)
+  #expect(first <= limit)
+  site.advance(2)
+  d.check()
+  try await scene.waitFor { site.publications.count == 2 || !d.active }
+  #expect(site.publications == [true, false])
+  let second = try #require(site.publishedUntil.last)
+  #expect(second <= limit)
+  #expect(second <= nowMS() + 2_000)
+  d.stop()
 }
 
 @Test @MainActor func idleExpiryBindBarrierKeepsOnlyTheUnusedApproval() async throws {

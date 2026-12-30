@@ -103,8 +103,9 @@ Personal access works with the device app closed.
    while the gateway confirms the additional fresh inventory and the
    deployment is checked. The matching gateway record must stay current
    until the worker acknowledges the first offer. The app rechecks the
-   exact independent approval for the rest of that window. Missing,
-   changed or expired approval closes admission.
+   exact independent approval for the rest of that window. Availability
+   reports expire within five seconds and never extend the approval.
+   Missing, changed or expired approval closes admission.
    Check the status at the top of the window. An offer request alone
    cannot authorize a turn.
 

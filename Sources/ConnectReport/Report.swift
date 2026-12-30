@@ -133,6 +133,7 @@ public final class DeviceReports {
   private var paused = true
   private var interrupted = false
   private var lastSample: Date?
+  private var availabilityLimit: Int64?
   private var needsNewReading = ContinuousClock.now
   private let invalidate: () -> Void
   private lazy var probe = MacPreview { [weak self] in self?.interrupt() }
@@ -167,6 +168,12 @@ public final class DeviceReports {
     interrupted = true
     needsNewReading = .now
     invalidate()
+  }
+
+  /// Shorten future observations for this session. A later sample or
+  /// rebind cannot extend the independent consent used to create them.
+  package func restrictAvailability(untilMS limit: Int64) {
+    availabilityLimit = min(availabilityLimit ?? limit, limit)
   }
 
   /// A manual resume requests a new observation. It never reactivates a report.
@@ -260,7 +267,7 @@ public final class DeviceReports {
       // the original observation and shorten it at every earlier deadline.
       let cutoff = min(
         verdict.expiresAtMS, verdict.observedAtMS + 5_000,
-        session.expiresAtMS, deployment.deadline.limit)
+        session.expiresAtMS, deployment.deadline.limit, availabilityLimit ?? maxWire)
       guard cutoff > nowMS() else { throw EnrollmentError.stale }
       report = try encode([
         "schema_version": 2, "identity": CheckedJSON.object(deployment.identity),

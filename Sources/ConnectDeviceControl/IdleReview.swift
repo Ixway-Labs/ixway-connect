@@ -177,6 +177,18 @@ package struct IdleConfirmation: Equatable, Sendable {
     }
     // A synchronous site callback can return at or beyond a cutoff.
     try checkTime()
+    if let approval, let consentDeadline {
+      // Cap the encoded observation too. Preserve the earlier cutoff
+      // when wall time and the continuous clock have advanced differently.
+      let wall = Int64(Date().timeIntervalSince1970 * 1000)
+      let time = clock()
+      guard time >= last, time < consentDeadline else { throw EnrollmentError.expired }
+      let parts = time.duration(to: consentDeadline).components
+      let remainingMS = parts.seconds * 1000 + parts.attoseconds / 1_000_000_000_000_000
+      let limit = min(approval.validUntilMS, wall + remainingMS)
+      guard limit > wall else { throw EnrollmentError.expired }
+      handoff.restrictAvailability(untilMS: limit)
+    }
   }
 
   private func wait(until ready: () -> Bool) async throws {

@@ -145,6 +145,10 @@ public enum SharingState: Equatable, Sendable {
     return state == .offering && currentSession(receipt: session.receipt)
   }
 
+  func restrictAvailability(untilMS limit: Int64) {
+    reports.restrictAvailability(untilMS: limit)
+  }
+
   /// Arming is an explicit owner decision. The interaction itself makes
   /// this Mac active. Wait for the first fresh idle observation before
   /// issuing the single manual resume to the worker.
