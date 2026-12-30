@@ -53,6 +53,9 @@ the staging script whenever the payload changes. File names alone cannot
 verify contents, signatures or the approved payload digest. Delete rehearsal
 outputs only from their private staging directory after inspection.
 
+Run `Packaging/test-distribution.sh` for offline profile, receipt and
+permission checks. It uses synthetic plists and empty files. The fixture
+and signed application preflight use the build host's `/usr/bin/python3`.
 Rehearsal uses Python 3 for the optional worker pipe tests. Verify
 `Packaging/test-device.sh DEVICE ACCESS` and
 `Packaging/test-stage.sh ACCESS WORKER` on the expanded development packages.
@@ -75,14 +78,32 @@ Never promote an unsigned tree digest.
    transport or gateway authority may sign software.
 2. With explicit permission for signing and timestamping, use the same
    commands with `sign` and fresh destinations. Signing runs inside out,
-   including native worker libraries. Validate profiles, hardened runtime,
-   signed nested code, actual app and helper groups and installer chain.
-   A local signature alone is insufficient.
+   including native worker libraries. Before signing any bundle, the
+   builder checks each embedded profile copy for dates, team, explicit
+   identifier, all-device scope, debug access and requested Keychain coverage.
+   A profile can permit the team wildcard. Signed Keychain claims stay exact.
+   Independently approve the Apple chain, signing certificate authorization
+   and platform. Verify hardened runtime, nested signatures, effective groups
+   and installer chain. The builder checks staged and expanded app modes
+   after signing. Check installed ownership, ACLs and ordinary-user access
+   on the clean Mac.
 3. Follow [Apple's notarization procedure](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution)
    only with separate approval to submit. Require an accepted submission,
    staple and validate the ticket, and assess the installer with Gatekeeper.
    Keep the notarization record private. Freeze the final bytes after stapling.
    Recheck on a clean Mac with no developer runtime, both online and offline.
+
+### Signed source receipts
+
+Only `sign` stages a `Sources-${CONNECT_SOURCE}-${GATEWAY_SOURCE}.txt`
+receipt. It goes in the outer app's `Contents/Resources` before bundle
+signing or at the worker version root before tree measurement. Each value
+is a public lowercase 40-hex commit. The two lines are `connectCommit=…`
+and `gatewayCommit=…` in that order. The signed package inventory requires
+the exact filename derived from both manifest fields. A revision change
+requires a new receipt and package. The filename records a declaration.
+Independently approve both commits and retain build provenance linking
+the tested source pair to the final stapled package digest.
 
 ### Pairing device and worker builds
 

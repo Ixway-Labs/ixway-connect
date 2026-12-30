@@ -84,7 +84,7 @@ enum InstallerPolicy {
       })
     else { throw UpdateError.invalidManifest }
     // pkgbuild can record one AppleDouble entry per existing payload item.
-    let payload = files.filter { !(($0 as NSString).lastPathComponent.hasPrefix("._")) }
+    var payload = files.filter { !(($0 as NSString).lastPathComponent.hasPrefix("._")) }
     guard
       files.subtracting(payload).allSatisfy({ file in
         let name = (file as NSString).lastPathComponent
@@ -92,6 +92,14 @@ enum InstallerPolicy {
         return payload.contains(base)
       })
     else { throw UpdateError.invalidManifest }
+    if requireProfiles {
+      // Match the signed inventory to the manifest. The name alone cannot prove provenance.
+      let directory = release.component == .worker ? prefix : prefix + "/Contents/Resources"
+      let marker = directory + "/Sources-\(release.connectCommit)-\(release.gatewayCommit).txt"
+      guard hex(release.connectCommit, 40), hex(release.gatewayCommit, 40),
+        payload.remove(marker) != nil
+      else { throw UpdateError.invalidManifest }
+    }
     let bundles = info.elements(forName: "bundle")
     switch release.component {
     case .access:

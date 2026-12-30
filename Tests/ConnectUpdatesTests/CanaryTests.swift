@@ -64,7 +64,9 @@ final class Local {
     _ version: String = "1.0.0", _ sequence: UInt64 = 1, floor: String = "1.0.0", from: String = "",
     component: Component = .worker, wire: Int? = nil, proto: Int? = nil, journal: Int = 1,
     payload: Data? = nil,
-    base: String = origin, signer: String = team
+    base: String = origin, signer: String = team,
+    connectCommit: String = String(repeating: "a", count: 40),
+    gatewayCommit: String = String(repeating: "b", count: 40)
   ) throws -> Release {
     let data = payload ?? Data(version.utf8)
     let usesWorker = component == .worker
@@ -72,8 +74,7 @@ final class Local {
       format: 1, component: component, origin: base, team: signer,
       sequence: sequence, issued: 90, expires: 150, version: BuildVersion(version),
       minimum: BuildVersion(floor),
-      rollbackFrom: from, connectCommit: String(repeating: "a", count: 40),
-      gatewayCommit: String(repeating: "b", count: 40),
+      rollbackFrom: from, connectCommit: connectCommit, gatewayCommit: gatewayCommit,
       protocolMin: proto ?? (usesWorker ? 2 : 1), protocolMax: proto ?? (usesWorker ? 2 : 1),
       tetherWire: wire ?? (usesWorker ? 6 : 0), journal: journal, sha256: digest(data),
       bytes: data.count)
@@ -398,12 +399,76 @@ private func workerInventory() -> [String] {
   return [".", "./1.0.0"] + paths.map { "./1.0.0/" + $0 }
 }
 
+private func checkSourceMarker(
+  _ release: Release, metadata: String, files: [String], claims: [String] = [],
+  directory: String, misplaced: String
+) throws {
+  func check(_ entries: [String], signed: Bool = true) throws {
+    try InstallerPolicy.validate(
+      metadata: Data(metadata.utf8), bom: entries.joined(separator: "\n"), release: release,
+      requireProfiles: signed)
+  }
+  let connect = release.connectCommit
+  let gateway = release.gatewayCommit
+  let other = String(repeating: "0", count: 40)
+  let name = "Sources-\(connect)-\(gateway).txt"
+  let expected = directory + "/" + name
+  let sidecar = directory + "/._" + name
+  let payload = files + claims
+  let wrongConnect = directory + "/Sources-\(other)-\(gateway).txt"
+  for markers in [
+    [], [sidecar], [wrongConnect], [directory + "/Sources-\(connect)-\(other).txt"],
+    [directory + "/Sources-\(gateway)-\(connect).txt"], [misplaced + "/" + name],
+    [expected, expected], [expected, wrongConnect], [expected, misplaced + "/" + name],
+  ] {
+    #expect(throws: UpdateError.invalidManifest, "Unexpected markers \(markers)") {
+      try check(payload + markers)
+    }
+  }
+  try check(files, signed: false)
+  #expect(throws: UpdateError.invalidManifest) { try check(files + [expected], signed: false) }
+  if !claims.isEmpty {
+    #expect(throws: UpdateError.invalidManifest) { try check(files + [expected]) }
+  }
+  for required in claims + [directory + "/LICENSE"] {
+    #expect(throws: UpdateError.invalidManifest, "Missing \(required)") {
+      try check(payload.filter { $0 != required } + [expected])
+    }
+  }
+  try check(payload + [expected])
+  try check(payload + [expected, sidecar])
+}
+
+private let workerPackageInfo = """
+  <pkg-info identifier="ai.ixway.connect.worker" version="1.0.0" postinstall-action="none" relocatable="false" install-location="/Library/Application Support/Ixway Connect/Workers"/>
+  """
+
+@Test func workerPackageRequiresReleaseSources() throws {
+  let t = try Local()
+  let connect = String(repeating: "c1", count: 20)
+  let gateway = String(repeating: "d2", count: 20)
+  let files = workerInventory()
+  try checkSourceMarker(
+    t.descriptor(connectCommit: connect, gatewayCommit: gateway), metadata: workerPackageInfo,
+    files: files, directory: "./1.0.0", misplaced: "./1.0.0/releases/1.0.0")
+  for (source, server) in [
+    (connect.uppercased(), gateway), (connect, gateway.uppercased()),
+    (String(connect.dropLast()), gateway), (connect, gateway + "0"),
+  ] {
+    let release = try t.descriptor(connectCommit: source, gatewayCommit: server)
+    let names = files + ["./1.0.0/Sources-\(source)-\(server).txt"]
+    #expect(throws: UpdateError.invalidManifest) {
+      try InstallerPolicy.validate(
+        metadata: Data(workerPackageInfo.utf8), bom: names.joined(separator: "\n"),
+        release: release, requireProfiles: true)
+    }
+  }
+}
+
 @Test func signedMetadataMustIdentifyThePackageAndDestination() throws {
   let t = try Local()
   let r = try t.descriptor()
-  let xml = """
-    <pkg-info identifier="ai.ixway.connect.worker" version="1.0.0" postinstall-action="none" relocatable="false" install-location="/Library/Application Support/Ixway Connect/Workers"/>
-    """
+  let xml = workerPackageInfo
   let inventory = workerInventory()
   let files = inventory.joined(separator: "\n")
   for absent in [
@@ -484,16 +549,13 @@ private func workerInventory() -> [String] {
     contents + "/_CodeSignature", contents + "/_CodeSignature/CodeResources",
     contents + "/embedded.provisionprofile",
   ]
-  func check(_ names: [String], metadata: String, requireProfiles: Bool = false) throws {
+  func check(_ names: [String], metadata: String) throws {
     try InstallerPolicy.validate(
-      metadata: Data(metadata.utf8), bom: names.joined(separator: "\n"), release: release,
-      requireProfiles: requireProfiles)
+      metadata: Data(metadata.utf8), bom: names.joined(separator: "\n"), release: release)
   }
-  try check(files, metadata: xml)
-  try check(files + claims, metadata: xml, requireProfiles: true)
-  #expect(throws: UpdateError.invalidManifest) {
-    try check(files, metadata: xml, requireProfiles: true)
-  }
+  try checkSourceMarker(
+    release, metadata: xml, files: files, claims: claims, directory: contents + "/Resources",
+    misplaced: contents)
   for extra in [
     claims[0], contents + "/._unrelated", contents + "/Library/LaunchAgents/agent.plist",
     contents + "/Helpers/ixway-worker", contents + "/MacOS/ixway-connect",
@@ -596,14 +658,13 @@ private func workerInventory() -> [String] {
       path + "/embedded.provisionprofile",
     ]
   }
-  func check(_ items: [String], requireProfiles: Bool = false) throws {
+  func check(_ items: [String]) throws {
     try InstallerPolicy.validate(
-      metadata: Data(xml.utf8), bom: items.joined(separator: "\n"), release: release,
-      requireProfiles: requireProfiles)
+      metadata: Data(xml.utf8), bom: items.joined(separator: "\n"), release: release)
   }
-  try check(files)
-  try check(files + signatures(contents) + signatures(helper), requireProfiles: true)
-  #expect(throws: UpdateError.invalidManifest) { try check(files, requireProfiles: true) }
+  try checkSourceMarker(
+    release, metadata: xml, files: files, claims: signatures(contents) + signatures(helper),
+    directory: contents + "/Resources", misplaced: helper + "/Resources")
   for extras in [
     signatures(contents), signatures(helper), [contents + "/Helpers/ixway-worker"],
     [helper + "/MacOS/ixway-connect-device"], [contents + "/._unknown"],

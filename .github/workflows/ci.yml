@@ -26,6 +26,10 @@ jobs:
       - run: Packaging/test-swift.sh --no-parallel
       - name: Exercise concurrent control connections
         run: Packaging/test-swift.sh --parallel --filter ConnectServiceCoreTests
+      - name: Exercise concurrent update checks
+        run: Packaging/test-swift.sh --parallel --filter ConnectUpdatesTests
+      - name: Check distribution guards with offline fixtures
+        run: Packaging/test-distribution.sh
       - name: Stage unsigned access component
         run: |
           Packaging/stage.sh access "$RUNNER_TEMP/access"

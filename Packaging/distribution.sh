@@ -8,22 +8,6 @@ usage() {
   echo 'Usage: distribution.sh rehearse|sign access|device OUT | rehearse|sign worker OUT OTP_ROOT' >&2
   exit 64
 }
-[[ $(uname -sm) == "Darwin arm64" && $EUID != 0 ]] || exit 77
-[[ $# -eq 3 && ( "$2" == access || "$2" == device ) || $# -eq 4 && "$2" == worker ]] || usage
-[[ "$1" == rehearse || "$1" == sign ]] || usage
-mode="$1"
-component="$2"
-parent=$(cd "$(dirname "$3")" && pwd -P)
-out="$parent/$(basename "$3")"
-[[ "$out" == *.pkg && ! -e "$out" && ! -L "$out" ]] || exit 73
-otp=
-if [[ "$component" == worker ]]; then otp=$(cd "$4" && pwd -P); fi
-cd "$(dirname "$0")/.."
-version=$(cat VERSION)
-[[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 65
-work=$(mktemp -d "$parent/.pkg.XXXXXXXX")
-trap 'rm -rf "$work"' EXIT
-mkdir "$work/content"
 
 require_release_workspace() {
   [[ "${CONNECT_SOURCE:-}" =~ ^[0-9a-f]{40}$ ]] || exit 65
@@ -35,7 +19,6 @@ require_release_workspace() {
   [[ "${INSTALLER_IDENTITY:-}" == "Developer ID Installer: "*" ($TEAM_ID)" ]] || exit 65
 }
 
-
 sign_code() {
   local subject="$1"
   shift
@@ -43,31 +26,64 @@ sign_code() {
   codesign --verify --strict -R="anchor apple generic and certificate leaf[subject.OU] = \"$TEAM_ID\"" "$subject"
 }
 
-sign_bundle() {
-  local target="$1" id="$2" template="$3" profile="$4"
-  local decoded="$work/$template.plist" claims="$work/$template.entitlements" appid
-  [[ -f "$profile" && ! -L "$profile" ]] || exit 65
-  /usr/bin/security cms -D -i "$profile" -o "$decoded"
-  appid=$(/usr/libexec/PlistBuddy -c "Print :Entitlements:com.apple.application-identifier" "$decoded")
-  [[ "$appid" == "$TEAM_ID.$id" ]] || exit 65
-  [[ $(plutil -extract TeamIdentifier.0 raw "$decoded") == "$TEAM_ID" ]] || exit 65
-  [[ $(plutil -extract ProvisionsAllDevices raw "$decoded") == true ]] || exit 65
-  cp "$profile" "$target/Contents/embedded.provisionprofile"
-  chmod 644 "$target/Contents/embedded.provisionprofile"
-  sed "s/\$(DEVELOPMENT_TEAM)/$TEAM_ID/g" "Packaging/$template.entitlements" > "$claims"
-  plutil -lint "$claims"
-  sign_code "$target" --identifier "$id" --entitlements "$claims" --generate-entitlement-der
+decode_profile() {
+  /usr/bin/security cms -D -i "$1" -o "$2"
 }
 
-if [[ "$mode" == sign ]]; then
-  require_release_workspace
+prepare_bundle() {
+  local target="$1" id="$2" template="$3" profile="$4"
+  local decoded="$work/$template.plist" claims="$work/$template.entitlements"
+  local embedded="$target/Contents/embedded.provisionprofile"
+  [[ "$profile" == /* && -f "$profile" && ! -L "$profile" ]] || exit 65
+  # Decode the copy that goes into the bundle. Never reopen the source.
+  cp "$profile" "$embedded"
+  chmod 644 "$embedded"
+  decode_profile "$embedded" "$decoded"
+  sed "s/\$(DEVELOPMENT_TEAM)/$TEAM_ID/g" "Packaging/$template.entitlements" > "$claims"
+  plutil -lint -s "$claims"
+  /usr/bin/python3 -I Packaging/check-profile.py "$decoded" "$claims" "$TEAM_ID" "$id" || exit 65
+}
+
+sign_bundle() {
+  sign_code "$1" --identifier "$2" --entitlements "$work/$3.entitlements" --generate-entitlement-der
+}
+
+check_application_modes() {
+  local invalid
+  invalid=$(cd "$1" && find . ! \
+    \( \( -type d -perm 0755 \) -o \
+       \( -type f -path '*/Contents/MacOS/*' -perm 0755 \) -o \
+       \( -type f ! -path '*/Contents/MacOS/*' -perm 0644 \) \) -print -quit)
+  [[ -z "$invalid" ]] || { echo "Unexpected application permissions" >&2; exit 65; }
+}
+
+write_source_receipt() {
+  local receipt="$1/Sources-$CONNECT_SOURCE-$GATEWAY_SOURCE.txt"
+  [[ ! -e "$receipt" && ! -L "$receipt" ]] || exit 65
+  (set -C; printf 'connectCommit=%s\ngatewayCommit=%s\n' "$CONNECT_SOURCE" "$GATEWAY_SOURCE" > "$receipt") || exit 65
+  chmod 644 "$receipt"
+}
+
+sign_application() {
+  local app="$1" agent="$1/Contents/Helpers/Ixway Connect Service.app"
   if [[ "$component" == access ]]; then
-    : "${SERVICE_PROFILE:?Missing service provisioning profile}"
-    : "${APP_PROFILE:?Missing app provisioning profile}"
-  elif [[ "$component" == device ]]; then
-    : "${DEVICE_PROFILE:?Missing device provisioning profile}"
+    prepare_bundle "$agent" ai.ixway.connect.service Service "$SERVICE_PROFILE"
+    prepare_bundle "$app" ai.ixway.connect App "$APP_PROFILE"
+  else
+    prepare_bundle "$app" ai.ixway.connect.device Device "$DEVICE_PROFILE"
   fi
-fi
+  write_source_receipt "$app/Contents/Resources"
+  if [[ "$component" == access ]]; then
+    sign_bundle "$agent" ai.ixway.connect.service Service
+    sign_bundle "$app" ai.ixway.connect App
+  else
+    sign_bundle "$app" ai.ixway.connect.device Device
+  fi
+  # Signing adds resources after initial staging under a private umask.
+  normalize_modes "$app"
+  check_application_modes "$app"
+  codesign --verify --deep --strict "$app"
+}
 
 normalize_modes() {
   # Staging is owner-only. The installed payload should be readable by
@@ -79,14 +95,11 @@ normalize_modes() {
 
 package_access() {
   local app="$work/content/Ixway Connect.app"
-  local agent="$app/Contents/Helpers/Ixway Connect Service.app"
   Packaging/stage.sh access "$app"
   Packaging/test-stage.sh "$app"
   normalize_modes "$app"
   if [[ "$mode" == sign ]]; then
-    sign_bundle "$agent" ai.ixway.connect.service Service "$SERVICE_PROFILE"
-    sign_bundle "$app" ai.ixway.connect App "$APP_PROFILE"
-    codesign --verify --deep --strict "$app"
+    sign_application "$app"
   fi
 
   package_application "Ixway Connect.app"
@@ -98,8 +111,7 @@ package_device() {
   Packaging/test-device.sh "$app"
   normalize_modes "$app"
   if [[ "$mode" == sign ]]; then
-    sign_bundle "$app" ai.ixway.connect.device Device "$DEVICE_PROFILE"
-    codesign --verify --deep --strict "$app"
+    sign_application "$app"
   fi
   package_application "Ixway Connect Device.app"
 }
@@ -120,6 +132,7 @@ package_worker() {
   Packaging/stage.sh worker "$worker" "$otp"
   normalize_modes "$worker"
   if [[ "$mode" == sign ]]; then
+    write_source_receipt "$worker"
     local file
     while IFS= read -r -d '' file; do
       if [[ $(/usr/bin/file -b "$file") == Mach-O* ]]; then
@@ -151,6 +164,9 @@ build_component() {
   pkgutil --expand-full "$package" "$work/check"
   diff -qr "$work/content" "$work/check/Payload"
   [[ ! -e "$work/check/Scripts" ]] || exit 65
+  if [[ "$mode" == sign && "$component" != worker ]]; then
+    check_application_modes "$work/check/Payload"
+  fi
   if [[ "$component" == worker ]]; then
     local expanded
     expanded=$("$work/pin" "$work/check/Payload/$version" "$version")
@@ -160,6 +176,35 @@ build_component() {
   ln "$package" "$out"
   shasum -a 256 "$out"
 }
+
+# The offline fixture sources just the functions above.
+[[ "${BASH_SOURCE[0]}" == "$0" ]] || return 0
+[[ $(uname -sm) == "Darwin arm64" && $EUID != 0 ]] || exit 77
+[[ $# -eq 3 && ( "$2" == access || "$2" == device ) || $# -eq 4 && "$2" == worker ]] || usage
+[[ "$1" == rehearse || "$1" == sign ]] || usage
+mode="$1"
+component="$2"
+parent=$(cd "$(dirname "$3")" && pwd -P)
+out="$parent/$(basename "$3")"
+[[ "$out" == *.pkg && ! -e "$out" && ! -L "$out" ]] || exit 73
+otp=
+if [[ "$component" == worker ]]; then otp=$(cd "$4" && pwd -P); fi
+cd "$(dirname "$0")/.."
+version=$(cat VERSION)
+[[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 65
+work=$(mktemp -d "$parent/.pkg.XXXXXXXX")
+trap 'rm -rf "$work"' EXIT
+mkdir "$work/content"
+
+if [[ "$mode" == sign ]]; then
+  require_release_workspace
+  if [[ "$component" == access ]]; then
+    : "${SERVICE_PROFILE:?Missing service provisioning profile}"
+    : "${APP_PROFILE:?Missing app provisioning profile}"
+  elif [[ "$component" == device ]]; then
+    : "${DEVICE_PROFILE:?Missing device provisioning profile}"
+  fi
+fi
 
 package_"$component"
 if [[ "$mode" == rehearse ]]; then
