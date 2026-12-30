@@ -20,21 +20,46 @@ struct BudgetEditor: View {
           amount("Storage ceiling", $budget.storageMiB)
           amount("Minimum free disk", $budget.minimumFreeMiB)
           Divider()
-          Toggle("Allow work only while idle", isOn: $budget.idleAllowed)
-          if budget.idleAllowed {
-            Text("Every day in UTC · End hour excluded").foregroundStyle(.secondary)
-            Stepper("Start hour \(budget.startHourUTC)", value: $budget.startHourUTC, in: 0...23)
-            Stepper("End hour \(budget.endHourUTC)", value: $budget.endHourUTC, in: 1...24)
-          }
+          schedule
         }.padding(6).disabled(locked)
       }
-      if !budget.idleAllowed {
+      if !budget.idleAllowed, BudgetHours(budget) != nil {
         Text("Inventory only. Offering work later requires a new approval.").fontWeight(.medium)
       }
       Text(
         "Idle requires AC power, 10 minutes of inactivity, normal pressure and temperature, and no known personal work. Missing signals block admission."
       )
       .foregroundStyle(.secondary)
+    }
+  }
+
+  @ViewBuilder private var schedule: some View {
+    if let hours = BudgetHours(budget) {
+      Toggle("Allow work only while idle", isOn: $budget.idleAllowed)
+      if budget.idleAllowed {
+        Text("Choose a daily window in UTC. The end hour is excluded.")
+          .foregroundStyle(.secondary)
+        Stepper(
+          "Start hour \(budget.startHourUTC)", value: $budget.editableStartHourUTC, in: hours.starts
+        )
+        .accessibilityLabel("Start hour in UTC")
+        .accessibilityValue("\(budget.startHourUTC)")
+        Stepper("End hour \(budget.endHourUTC)", value: $budget.editableEndHourUTC, in: hours.ends)
+          .accessibilityLabel("End hour in UTC")
+          .accessibilityValue("\(budget.endHourUTC)")
+          .accessibilityHint(
+            "The end hour is excluded. Hour 24 means midnight at the end of the day.")
+      }
+    } else {
+      Label(
+        "Invalid daily hours. The start must be earlier than the end in UTC.",
+        systemImage: "exclamationmark.triangle")
+      if locked {
+        Text("Review your saved registration with your operator.")
+      } else {
+        Text("Reset the hours to keep work off, then review your limits and preview again.")
+        Button("Reset to inventory only") { budget.resetInvalidHours() }
+      }
     }
   }
 
