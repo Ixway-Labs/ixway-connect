@@ -15,6 +15,12 @@ private final class IdleSite: IdleRuntimeReview, @unchecked Sendable {
   private var confirmation: IdleConfirmation?
   private let boot = UUID()
   private var reports = [Bool]()
+  private var delayed = 0
+  private var withdrawals = [DeviceWithdrawal]()
+  private var strict = false
+
+  var stopped: [DeviceWithdrawal] { lock.withLock { withdrawals } }
+  func revokeOnPause() { lock.withLock { strict = true } }
   private let expires = nowMS() + 800_000
 
   var pending: IdleRequest? { lock.withLock { request } }
@@ -44,13 +50,18 @@ private final class IdleSite: IdleRuntimeReview, @unchecked Sendable {
 
   func confirmation(for request: IdleRequest) -> IdleConfirmation? {
     lock.withLock {
+      instant += .seconds(delayed)
+      delayed = 0
       self.request = request
       return confirmation
     }
   }
 
-  func approve(_ confirmation: IdleConfirmation?) {
-    lock.withLock { self.confirmation = confirmation }
+  func approve(_ confirmation: IdleConfirmation?, delay: Int = 0) {
+    lock.withLock {
+      self.confirmation = confirmation
+      delayed = delay
+    }
   }
 
   func deployment(for plan: RuntimePlan, policy: ApprovedPolicy, residentBytes: Int64) throws
@@ -76,7 +87,13 @@ private final class IdleSite: IdleRuntimeReview, @unchecked Sendable {
     }
   }
 
-  func withdraw(receipt: Data, reason: DeviceWithdrawal) -> Bool { true }
+  func withdraw(receipt: Data, reason: DeviceWithdrawal) -> Bool {
+    lock.withLock {
+      withdrawals.append(reason)
+      if strict && (reason == .paused || reason == .stopped) { confirmation = nil }
+      return true
+    }
+  }
 }
 
 private func idleChoices(activate: Bool = true) -> IdleChoices {
@@ -345,5 +362,223 @@ private func idleChoices(activate: Bool = true) -> IdleChoices {
     #expect(await !scene.child.operations.contains("resume"))
     #expect(site.publications.isEmpty)
     #expect(handoff.state == .stopped)
+  }
+}
+
+@MainActor private func approveBoot(
+  _ site: IdleSite, _ scene: InstalledScenario, _ handoff: DeviceHandoff,
+  _ plan: RuntimePlan, validForMS: Int64 = 120_000, delay: Int = 0, desiredTTL: Int64? = nil
+) async throws -> Data {
+  let request = try #require(site.pending)
+  let deployment = try site.deployment(
+    for: plan, policy: handoff.policy, residentBytes: request.residentBytes)
+  await scene.gateway.approve(deployment.identity, forMS: desiredTTL)
+  site.approve(
+    IdleConfirmation(
+      request: request, identitySHA256: sha256(deployment.identity),
+      validUntilMS: nowMS() + validForMS), delay: delay)
+  return deployment.identity
+}
+
+@Test @MainActor func idleExpiryAtInventoryDeadlineCannotStartPreparation() async throws {
+  let site = IdleSite()
+  let (scene, handoff, plan) = try await idleScenario(site)
+  let d = scene.device
+  await scene.gateway.set(.holdReport)
+  d.queueRuntime(plan, choices: idleChoices(activate: false))
+  scene.readings.idle = true
+  d.check()
+  try await scene.waitFor { await scene.gateway.waiting }
+  site.advance(4)
+  try #require(await scene.link.poll(attempt: handoff.attempt))
+  site.advance(2)
+  await scene.gateway.release()
+  try await scene.waitFor { !d.active || d.idleStage == .prepared }
+  #expect(!d.active)
+  #expect(await !scene.child.operations.contains("preview"))
+  d.stop()
+}
+
+@Test @MainActor func idleExpiryDuringDecisionCannotPublishAnotherInventory() async throws {
+  let site = IdleSite()
+  let (scene, handoff, plan) = try await idleScenario(site)
+  let d = scene.device
+  d.queueRuntime(plan, choices: idleChoices())
+  scene.readings.idle = true
+  d.check()
+  try await scene.waitFor { site.pending != nil }
+  for _ in 1...14 {
+    site.advance(2)
+    try #require(await scene.link.poll(attempt: handoff.attempt))
+  }
+  _ = try await approveBoot(site, scene, handoff, plan, delay: 2)
+  try await scene.waitFor { !d.active || d.idleStage == .offered }
+  #expect(!d.active)
+  #expect(await scene.gateway.exchanges.count == 2)
+  #expect(await !scene.child.operations.contains("bind"))
+  #expect(site.publications.isEmpty)
+  d.stop()
+}
+
+@Test @MainActor func idleExpiryAndWithdrawalFenceEveryPublicationAndLocalAdmission() async throws {
+  for event in ["expire", "withdraw", "admission", "clock", "lateAck"] {
+    let site = IdleSite()
+    let (scene, handoff, plan) = try await idleScenario(site)
+    let d = scene.device
+    d.queueRuntime(plan, choices: idleChoices())
+    scene.readings.idle = true
+    d.check()
+    try await scene.waitFor { site.pending != nil }
+    if event == "lateAck" { await scene.child.delayNext("resume") }
+    let identity = try await approveBoot(site, scene, handoff, plan, validForMS: 4_000)
+    if event == "lateAck" {
+      try await scene.waitFor { await scene.child.waiting }
+      site.advance(4)
+      await scene.child.release()
+      try await scene.waitFor { !d.active || handoff.state != .confirming }
+    } else {
+      try await scene.waitFor { d.idleStage == .offered || !d.active }
+      try #require(handoff.state == .offering)
+      switch event {
+      case "withdraw": site.approve(nil)
+      case "clock": site.advance(-1)
+      default: site.advance(4)
+      }
+      if event == "admission" {
+        #expect(!handoff.allowsNewWork(identity: identity))
+      } else {
+        d.check()
+      }
+    }
+    #expect(handoff.state != .offering)
+    #expect(site.publications == [true])
+    #expect(!handoff.allowsNewWork(identity: identity))
+    d.stop()
+  }
+}
+
+@Test @MainActor func idleExpiryBindBarrierKeepsOnlyTheUnusedApproval() async throws {
+  let site = IdleSite()
+  site.revokeOnPause()
+  let (scene, handoff, plan) = try await idleScenario(site)
+  let d = scene.device
+  d.queueRuntime(plan, choices: idleChoices())
+  scene.readings.idle = true
+  d.check()
+  try await scene.waitFor { site.pending != nil }
+  let identity = try await approveBoot(site, scene, handoff, plan)
+  try await scene.waitFor { d.idleStage == .offered || !d.active }
+  try #require(handoff.state == .offering)
+  #expect(await scene.child.operations.contains("pause"))
+  #expect(!site.stopped.contains(.paused))
+  d.check()
+  try await scene.waitFor { site.publications.count == 2 || !d.active }
+  #expect(site.publications == [true, false])
+  d.pause()
+  #expect(site.stopped.contains(.paused))
+  #expect(!handoff.allowsNewWork(identity: identity))
+  d.resumeWhenIdle()
+  d.check()
+  #expect(site.publications == [true, false])
+  d.stop()
+}
+
+@Test @MainActor func idleExpiryOfDesiredDuringFirstPauseOrAcknowledgementStopsTheOffer()
+  async throws
+{
+  for action in ["pause", "resume"] {
+    let site = IdleSite()
+    let (scene, handoff, plan) = try await idleScenario(site)
+    let d = scene.device
+    d.queueRuntime(plan, choices: idleChoices())
+    scene.readings.idle = true
+    d.check()
+    try await scene.waitFor { site.pending != nil }
+    await scene.child.delayNext(action)
+    _ = try await approveBoot(site, scene, handoff, plan, desiredTTL: 1_500)
+    try await scene.waitFor { await scene.child.waiting }
+    try await Task.sleep(for: .milliseconds(1_550))
+    await scene.child.release()
+    try await scene.waitFor { !d.active || d.idleStage == .offered }
+    #expect(!d.active)
+    #expect(handoff.state == .stopped)
+    #expect(site.publications == (action == "pause" ? [] : [true]))
+    d.stop()
+  }
+}
+
+@Test @MainActor func idleExpiryDrainDuringPendingSampleRetiresInsteadOfReopening() async throws {
+  let site = IdleSite()
+  let (scene, handoff, plan) = try await idleScenario(site)
+  let d = scene.device
+  d.queueRuntime(plan, choices: idleChoices())
+  scene.readings.idle = true
+  d.check()
+  try await scene.waitFor { site.pending != nil }
+  let identity = try await approveBoot(site, scene, handoff, plan)
+  try await scene.waitFor { d.idleStage == .offered || !d.active }
+  try #require(handoff.state == .offering)
+  await scene.child.delayNext("sample")
+  d.check()
+  try await scene.waitFor { await scene.child.waiting }
+  d.drain()
+  #expect(!handoff.allowsNewWork(identity: identity))
+  #expect(site.stopped.contains(.draining))
+  #expect(site.stopped.last == .stopped)
+  await scene.child.release()
+  d.check()
+  #expect(!d.active)
+  #expect(handoff.state == .stopped)
+  #expect(await !scene.child.operations.contains("drain"))
+  #expect(site.publications == [true, false])
+}
+
+@Test @MainActor func idleExpiryWhileActiveCannotHidePressureAndQueueAgain() async throws {
+  let site = IdleSite()
+  let (scene, handoff, plan) = try await idleScenario(site)
+  let d = scene.device
+  d.queueRuntime(plan, choices: idleChoices())
+  scene.readings.pressure = false
+  d.check()
+  #expect(!d.active)
+  #expect(handoff.state == .stopped)
+  scene.readings.pressure = true
+  scene.readings.idle = true
+  d.check()
+  #expect(d.idleStage == nil)
+  #expect(await !scene.child.operations.contains("preview"))
+  d.stop()
+}
+
+@Test @MainActor func idleExpiryOwnerWithdrawalBeforeFirstOfferAlwaysWins() async throws {
+  for action in ["bind", "pause", "resume"] {
+    for button in ["pause", "drain", "stop"] {
+      let site = IdleSite()
+      let (scene, handoff, plan) = try await idleScenario(site)
+      let d = scene.device
+      d.queueRuntime(plan, choices: idleChoices())
+      scene.readings.idle = true
+      d.check()
+      try await scene.waitFor { site.pending != nil }
+      await scene.child.delayNext(action)
+      let identity = try await approveBoot(site, scene, handoff, plan)
+      try await scene.waitFor { await scene.child.waiting }
+      switch button {
+      case "pause": d.pause()
+      case "drain": d.drain()
+      default: d.stop()
+      }
+      #expect(!d.active)
+      #expect(handoff.state == .stopped)
+      #expect(!handoff.allowsNewWork(identity: identity))
+      let before = site.publications
+      #expect(before == (action == "resume" ? [true] : []))
+      await scene.child.release()
+      await Task.yield()
+      d.check()
+      #expect(site.publications == before)
+      #expect(!handoff.allowsNewWork(identity: identity))
+      #expect(site.stopped.last == .stopped)
+    }
   }
 }

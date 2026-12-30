@@ -367,7 +367,8 @@ package enum InstalledInventoryStatus: Equatable, Sendable {
         runtime?.withdraw(receipt: session.receipt, reason: reason) ?? true
       } ?? true
     guard closed, operation == nil, active.availability == nil,
-      reason == .paused || reason == .draining, active.sending == nil,
+      reason == .paused || reason == .draining || reason == .bindingBarrier,
+      active.sending == nil,
       let session = active.session, let wire = active.wire,
       current(receipt: session.receipt, attempt: attempt)
     else {
@@ -421,6 +422,10 @@ package enum InstalledInventoryStatus: Equatable, Sendable {
       active.pauseIntent == nil, active.sending == nil, active.availability == nil
     else { return false }
     return authority.authorized(active.ticket)
+  }
+
+  func matchesReceipt(_ deployment: ReviewedDeployment) -> Bool {
+    live?.identity == deployment.identity && live?.receipt?.matches(deployment) == true
   }
 
   func proposal() -> ReviewedDeployment? {
@@ -504,7 +509,7 @@ package enum InstalledInventoryStatus: Equatable, Sendable {
       if let deployment {
         guard active.receipt?.matches(deployment) == true else { throw EnrollmentError.stale }
         active.identity = deployment.identity
-        try handoff.bind(deployment)
+        try handoff.bind(deployment, initialBarrier: reviewed != nil)
         try require(active)
       }
     } catch {

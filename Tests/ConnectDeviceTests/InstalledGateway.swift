@@ -22,7 +22,11 @@ actor InstalledGateway: EnrollmentEndpoint {
   private var digest = ""
   private var generation = 0
   private var approvedIdentity: Data?
-  func approve(_ identity: Data) { approvedIdentity = identity }
+  private var desiredTTL: Int64?
+  func approve(_ identity: Data, forMS: Int64? = nil) {
+    approvedIdentity = identity
+    desiredTTL = forMS
+  }
   private var accepted: Data?
   private var held: CheckedContinuation<Void, Never>?
   private(set) var requested = 0
@@ -169,7 +173,8 @@ actor InstalledGateway: EnrollmentEndpoint {
       desired =
         [
           "identity": try CheckedJSON.object(approvedIdentity),
-          "memory_required_bytes": RuntimePlan.estimatedBytes, "valid_until_ms": observed + ttl,
+          "memory_required_bytes": RuntimePlan.estimatedBytes,
+          "valid_until_ms": observed + (desiredTTL ?? ttl),
         ] as Document
     }
     return try (

@@ -101,7 +101,10 @@ Personal access works with the device app closed.
    its runtime boot and evidence, through the separate trusted channel.
    Do not interact with this Mac to approve it. The worker stays paused
    while the gateway confirms the additional fresh inventory and the
-   deployment is checked. Missing or mismatched approval blocks the offer.
+   deployment is checked. The matching gateway record must stay current
+   until the worker acknowledges the first offer. The app rechecks the
+   exact independent approval for the rest of that window. Missing,
+   changed or expired approval closes admission.
    Check the status at the top of the window. An offer request alone
    cannot authorize a turn.
 
@@ -115,8 +118,10 @@ your operator.
 
 - **Pause** (Shift–Command–P), **Drain** and **Stop** cancel any queued
   preparation or offer. Pause closes new admissions. Drain refuses new
-  work while existing work may finish. During a pending publication, all
-  three close the session and cancel the upload. If inventory may have
+  work while existing work may finish. If a report or worker acknowledgment
+  is pending, all three close the session. In that case the worker may
+  never receive the drain command. Keep any uncertain work on hold and
+  check it by its original attempt ID. If inventory may have
   arrived, check with your operator before requesting another session.
   The app never resends an uncertain report. If the report was refused,
   check gateway access and your enrollment before reconnecting.
@@ -179,7 +184,10 @@ Runtime builds additionally provide an independently reviewed local
 authorizing the same session, policy and plan. Queuing requires site
 support for independent idle checks and exact approvals after launch.
 A plan display, local checkbox or gateway response alone cannot supply
-that approval. Fresh inventory reports have their own timestamps and
+that approval. A site must close admission synchronously on withdrawal.
+Only the initial binding barrier may retain the unused approval for this
+exact deployment. The owner pressing Pause or Drain withdraws it.
+Fresh inventory reports have their own timestamps and
 sequence numbers. The original plan stays bound to its reviewed inventory.
 
 The app checks the worker every two seconds. Six seconds without current

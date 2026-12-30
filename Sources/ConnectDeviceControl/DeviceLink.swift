@@ -81,6 +81,9 @@ public struct DeviceApproval: Sendable {
 }
 
 public enum DeviceWithdrawal: Sendable, Equatable {
+  /// Close all admission while binding an unoffered, separately approved
+  /// idle deployment. This is distinct from an owner pressing Pause.
+  case bindingBarrier
   case paused, draining, interrupted, stopped, expired, revoked
 }
 

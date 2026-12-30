@@ -81,8 +81,10 @@ package enum RuntimeStep: Equatable, Sendable {
 /// Supplied only by an approved site release. Every call is a bounded local
 /// operation, never a network request. A receipt, worker reply, desired-state
 /// echo or button press alone is insufficient. Never supply a default permit.
-/// End consent synchronously before returning true from withdraw. End all
-/// permission on parent loss, expiry or a missing local signal.
+/// Close admission synchronously before returning true from withdraw.
+/// Only the initial bindingBarrier may retain an unused independent decision
+/// for the same measured boot. Any other withdrawal ends that consent.
+/// End all permission on parent loss, expiry or a missing local signal.
 package protocol RuntimeReview: Sendable {
   func plan(session: DeviceSession, policy: ApprovedPolicy, inventorySHA256: String) throws
     -> RuntimePlan

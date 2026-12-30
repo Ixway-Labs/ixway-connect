@@ -68,7 +68,7 @@ package struct IdleConfirmation: Equatable, Sendable {
   private let clock: @Sendable () -> ContinuousClock.Instant
   private let sessionLimit: ContinuousClock.Instant
   private var last: ContinuousClock.Instant
-  private let wallStart: Date
+  private var lastWall: Date
   private var approval: IdleConfirmation?
   private var consentDeadline: ContinuousClock.Instant?
   private var expires: ContinuousClock.Instant?
@@ -95,8 +95,9 @@ package struct IdleConfirmation: Equatable, Sendable {
     self.clock = clock
     let start = clock()
     last = start
-    wallStart = Date()
-    let remaining = handoff.session.expiresAtMS - Int64(wallStart.timeIntervalSince1970 * 1000)
+    let startDate = Date()
+    lastWall = startDate
+    let remaining = handoff.session.expiresAtMS - Int64(startDate.timeIntervalSince1970 * 1000)
     guard (1...900_000).contains(remaining) else { throw EnrollmentError.expired }
     sessionLimit = start + .milliseconds(remaining)
   }
@@ -131,14 +132,27 @@ package struct IdleConfirmation: Equatable, Sendable {
     }
   }
 
-  private func readiness() throws -> AvailabilityReason {
-    let session = handoff.session
+  private func checkTime() throws {
     let now = clock()
-    guard !closed, !Task.isCancelled, now >= last, now < sessionLimit, Date() >= wallStart,
-      handoff.currentSession(receipt: session.receipt),
-      handoff.state == .paused || stage == .arming
+    let wall = Date()
+    guard !closed, !Task.isCancelled, now >= last, now < sessionLimit, wall >= lastWall,
+      handoff.currentSession(receipt: handoff.session.receipt)
     else { throw EnrollmentError.stale }
     last = now
+    lastWall = wall
+    if let expires, now >= expires { throw EnrollmentError.expired }
+    if let approval {
+      guard let consentDeadline, now < consentDeadline,
+        Double(approval.validUntilMS) > wall.timeIntervalSince1970 * 1000
+      else { throw EnrollmentError.denied }
+    }
+  }
+
+  private func readiness() throws -> AvailabilityReason {
+    let session = handoff.session
+    try checkTime()
+    guard handoff.state == .paused || stage == .arming || stage == .offered
+    else { throw EnrollmentError.stale }
     let signals = review.preparationSignals(plan: plan, session: session)
     guard signals.authorityCurrent, signals.reconciled, signals.personalContention == false
     else { throw EnrollmentError.denied }
@@ -158,23 +172,22 @@ package struct IdleConfirmation: Equatable, Sendable {
 
   private func requireIdle() throws {
     guard try readiness() == .idle else { throw EnrollmentError.unavailable }
-    if let expires, clock() >= expires { throw EnrollmentError.expired }
-    if let approval {
-      guard let consentDeadline, clock() < consentDeadline,
-        Double(approval.validUntilMS) > Date().timeIntervalSince1970 * 1000,
-        review.confirmation(for: approval.request) == approval
-      else { throw EnrollmentError.denied }
+    if let approval, review.confirmation(for: approval.request) != approval {
+      throw EnrollmentError.denied
     }
+    // A synchronous site callback can return at or beyond a cutoff.
+    try checkTime()
   }
 
   private func wait(until ready: () -> Bool) async throws {
     let limit = clock() + .seconds(6)
-    while !ready() {
+    while true {
+      let available = ready()
       try requireIdle()
       guard clock() < limit else { throw EnrollmentError.expired }
+      if available { return }
       try await Task.sleep(for: .milliseconds(100))
     }
-    try requireIdle()
   }
 
   private func sendInventory() async throws {
@@ -222,12 +235,26 @@ package struct IdleConfirmation: Equatable, Sendable {
     // it before issuing this one manual resume. Never arm a later window.
     try await wait { link.pipeReady }
     stage = .arming
-    try handoff.arm()
+    try handoff.arm { [weak self] in
+      guard let self, self.approval == decision,
+        self.handoff.reviewedIdentity == proposal.identity,
+        (try? self.requireIdle()) != nil
+      else { return false }
+      // Require the matching inventory through the first resume response.
+      // The independent confirmation must remain current for every sample.
+      return self.stage == .offered
+        || (self.stage == .arming && self.link.matchesReceipt(proposal))
+    }
     handoff.check()
     guard handoff.state == .confirming || handoff.state == .offering
     else { throw EnrollmentError.denied }
     try await wait { handoff.state != .confirming }
-    guard handoff.state == .offering else { throw EnrollmentError.denied }
+    guard handoff.state == .offering, link.matchesReceipt(proposal) else {
+      throw EnrollmentError.denied
+    }
+    // The startup margin no longer applies. Live worker probes guard
+    // residency, and the approval and session deadlines stay in force.
+    expires = nil
     stage = .offered
   }
 
@@ -241,8 +268,11 @@ package struct IdleConfirmation: Equatable, Sendable {
     let deadline = clock() + .seconds(30)
     while clock() < deadline {
       try requireIdle()
+      let start = clock()
+      let wall = Date()
+      guard start < deadline else { throw EnrollmentError.expired }
       if let decision = review.confirmation(for: request) {
-        let remaining = Double(decision.validUntilMS) - Date().timeIntervalSince1970 * 1000
+        let remaining = Double(decision.validUntilMS) - wall.timeIntervalSince1970 * 1000
         guard decision.request == request, remaining >= 1, remaining <= 900_000,
           decision.validUntilMS <= handoff.session.expiresAtMS,
           InstalledBytes.isDigest(decision.identitySHA256),
@@ -250,9 +280,10 @@ package struct IdleConfirmation: Equatable, Sendable {
             for: plan, policy: handoff.policy, residentBytes: bytes),
           !local.operatorAutoResume, sha256(local.identity) == decision.identitySHA256
         else { throw EnrollmentError.denied }
-        consentDeadline = clock() + .milliseconds(Int64(remaining))
+        consentDeadline = start + .milliseconds(Int64(remaining))
         approval = decision
         try requireIdle()
+        guard clock() < deadline else { throw EnrollmentError.expired }
         return decision
       }
       try await Task.sleep(for: .milliseconds(200))

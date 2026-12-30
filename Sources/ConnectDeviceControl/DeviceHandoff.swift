@@ -59,6 +59,7 @@ public enum SharingState: Equatable, Sendable {
   private let readings: DeviceReadings
   private var installed = false
   private var pending: Int64?
+  @ObservationIgnored private var offerCurrent: @MainActor () -> Bool = { true }
   @ObservationIgnored private lazy var reports = DeviceReports(policy: policy) { [weak self] in
     self?.interrupt()
   }
@@ -108,8 +109,20 @@ public enum SharingState: Equatable, Sendable {
 
   /// This is supplied by the trusted worker adapter, never by a form field.
   public func bind(_ deployment: ReviewedDeployment) throws {
+    try bind(deployment, initialBarrier: false)
+  }
+
+  func bind(_ deployment: ReviewedDeployment, initialBarrier: Bool) throws {
     guard currentSession(receipt: session.receipt) else { throw EnrollmentError.stale }
-    pause()
+    if initialBarrier {
+      guard state == .paused, !deploymentBound, identity == nil, pending == nil, let link
+      else { throw EnrollmentError.stale }
+      reports.pause()
+      link.withdraw(.bindingBarrier, attempt: attempt)
+      guard currentSession(receipt: session.receipt) else { throw EnrollmentError.stale }
+    } else {
+      pause()
+    }
     identity = nil
     deploymentID = nil
     guard let name = try CheckedJSON.object(deployment.identity)["deployment_id"] as? String
@@ -125,19 +138,25 @@ public enum SharingState: Equatable, Sendable {
     else { return false }
     let status = link.signals(identity: identity, attempt: attempt)
     let permitted = readings.allowsWork(reports, session.policy, identity, status)
-    if !permitted { interrupt() }
-    return permitted && state == .offering && currentSession(receipt: session.receipt)
+    guard permitted, offerCurrent() else {
+      interrupt()
+      return false
+    }
+    return state == .offering && currentSession(receipt: session.receipt)
   }
 
   /// Arming is an explicit owner decision. The interaction itself makes
   /// this Mac active. Wait for the first fresh idle observation before
   /// issuing the single manual resume to the worker.
-  func arm() throws {
+  func arm(while current: @escaping @MainActor () -> Bool = { true }) throws {
     guard state == .paused, let identity, let link, session.policy.allowWorkWhenIdle,
       currentSession(receipt: session.receipt)
     else { throw EnrollmentError.stale }
     let status = link.signals(identity: identity, attempt: attempt)
-    guard status.authorityCurrent, status.reconciled else { throw EnrollmentError.unavailable }
+    guard status.authorityCurrent, status.reconciled, current() else {
+      throw EnrollmentError.unavailable
+    }
+    offerCurrent = current
     state = .waiting
     reason = .active
   }
@@ -152,7 +171,7 @@ public enum SharingState: Equatable, Sendable {
       return
     }
     let fresh = link.signals(identity: identity, attempt: attempt)
-    guard fresh.authorityCurrent, fresh.reconciled else {
+    guard fresh.authorityCurrent, fresh.reconciled, offerCurrent() else {
       interrupt()
       return
     }
@@ -213,6 +232,7 @@ public enum SharingState: Equatable, Sendable {
     let fresh = link.signals(identity: identity, attempt: attempt)
     return fresh.authorityCurrent && fresh.reconciled && fresh.personalContention == false
       && (try? readings.readiness(session.policy, fresh.personalContention)) == .idle
+      && offerCurrent()
   }
 
   func pause(drain: Bool = false) {
