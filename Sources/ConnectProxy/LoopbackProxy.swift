@@ -15,8 +15,18 @@ public final class LoopbackProxy: @unchecked Sendable {
     self.issuer = issuer
   }
 
-  public var port: UInt16? { lock.withLock { listener?.status().port } }
-  public var state: AccessState { lock.withLock { listener?.status().state ?? .stopped } }
+  public var port: UInt16? { observation.port }
+  public var state: AccessState { observation.state }
+
+  /// Read all three values from one listener. Binding a port alone cannot
+  /// establish gateway reachability after a failed check or restart.
+  package var observation:
+    (
+      port: UInt16?, state: AccessState, responseAt: ContinuousClock.Instant?
+    )
+  {
+    lock.withLock { listener?.status() ?? (nil, .stopped, nil) }
+  }
 
   /// Zero requests a new ephemeral port. A conflicting saved port is an error.
   @discardableResult public func start(port: UInt16 = 0) throws -> UInt16 {
@@ -57,6 +67,7 @@ private final class Listener: @unchecked Sendable {
   private var exchanges: [UUID: Exchange] = [:]
   private var port: UInt16?
   private var state = AccessState.stopped
+  private var responseAt: ContinuousClock.Instant?
   private var stopping = false
 
   init(port: UInt16, identity: LocalIdentity, issuer: any ProxyIssuer) throws {
@@ -74,8 +85,8 @@ private final class Listener: @unchecked Sendable {
     }
   }
 
-  func status() -> (port: UInt16?, state: AccessState) {
-    queue.sync { (port, state) }
+  func status() -> (port: UInt16?, state: AccessState, responseAt: ContinuousClock.Instant?) {
+    queue.sync { (port, state, responseAt) }
   }
 
   func start() throws -> UInt16 {
@@ -138,9 +149,13 @@ private final class Listener: @unchecked Sendable {
     let id = UUID()
     let exchange = Exchange(connection, port: port, identity: identity, issuer: issuer) {
       [weak self] health, finished in
+      // Timestamp receipt before queuing the callback. An older response
+      // delivered late must not clear a newer failed Doctor result.
+      let observed = ContinuousClock.now
       self?.queue.async { [weak self] in
         guard let self, self.exchanges[id] != nil else { return }
         if let health { self.state = health }
+        if health == .ready { self.responseAt = observed }
         if finished { self.exchanges.removeValue(forKey: id) }
       }
     }

@@ -36,6 +36,7 @@ let package = Package(
     .executableTarget(name: "ConnectRelease", dependencies: ["ConnectWire", "ConnectUpdates"]),
     .testTarget(name: "ConnectUpdatesTests", dependencies: ["ConnectUpdates"]),
     .target(name: "ConnectUI", dependencies: ["ConnectServiceCore", "ConnectPreview"]),
+    .testTarget(name: "ConnectUITests", dependencies: ["ConnectUI", "ConnectServiceCore"]),
     .executableTarget(name: "ConnectApp", dependencies: ["ConnectUI"]),
     .target(name: "ConnectReport", dependencies: ["ConnectPreview", "ConnectWire"]),
     .testTarget(

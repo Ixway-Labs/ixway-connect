@@ -47,6 +47,29 @@ private final class Health: @unchecked Sendable {
   func update(_ state: AccessState) { lock.withLock { value = state } }
 }
 
+/// A local listener can be ready while the last gateway check is still
+/// negative. Only a later response from this listener can clear that result.
+struct GatewayReachability {
+  private(set) var value: Bool?
+  private var failedAt: ContinuousClock.Instant?
+
+  mutating func record(_ available: Bool, at now: ContinuousClock.Instant = .now) {
+    value = available
+    failedAt = available ? nil : now
+  }
+
+  mutating func observe(
+    _ state: AccessState, responseAt: ContinuousClock.Instant?, issue: inout ConnectionIssue?
+  ) {
+    guard state == .ready, let responseAt else { return }
+    if let failedAt {
+      guard responseAt > failedAt else { return }
+      if issue == .unavailable { issue = nil }
+    }
+    record(true)
+  }
+}
+
 public actor AccessAgent {
   private let current = Health()
   public nonisolated var health: AccessState { current.read() }
@@ -60,7 +83,7 @@ public actor AccessAgent {
   private var pendingOrigin: String?
   private var issue: ConnectionIssue?
   private var busy = false
-  private var reachable: Bool?
+  private var gateway = GatewayReachability()
   private var account: Binding?
   private var vault: GrantVault?
   private var proxy: LoopbackProxy?
@@ -173,7 +196,7 @@ public actor AccessAgent {
         try await diagnose()
       case .rotate:
         _ = try await vault.rotate()
-        reachable = true
+        gateway.record(true)
       case .revoke:
         try await stop()
         try await vault.revoke()
@@ -186,7 +209,10 @@ public actor AccessAgent {
         try await forget()
       default: throw ConnectionIssue.busy
       }
-    } catch { issue = problem(error) }
+    } catch {
+      issue = problem(error)
+      if issue == .unavailable && account != nil { gateway.record(false) }
+    }
     return await snapshot()
   }
 
@@ -252,7 +278,7 @@ public actor AccessAgent {
           throw ConnectionIssue.keychain
         }
         pendingOrigin = nil
-        reachable = true
+        gateway.record(true)
         try await start()
       } catch { issue = problem(error) }
     }
@@ -285,6 +311,7 @@ public actor AccessAgent {
     proxy?.stop()
     await vault?.stop()
     current.update(.stopped)
+    gateway = GatewayReachability()
     if var saved = account, saved.enabled {
       saved.enabled = false
       try saved.save(to: store)
@@ -300,7 +327,7 @@ public actor AccessAgent {
     vault = nil
     review = nil
     account = nil
-    reachable = nil
+    gateway = GatewayReachability()
   }
 
   private func forget() async throws {
@@ -317,13 +344,12 @@ public actor AccessAgent {
 
   private func diagnose() async throws {
     guard let binding = account, let proxy else { throw ConnectionIssue.stale }
-    reachable = false
     do {
       try await withThrowingTaskGroup(of: Void.self) { group in
         for tool in binding.tools.keys { group.addTask { try await proxy.check(tool) } }
         try await group.waitForAll()
       }
-      reachable = true
+      gateway.record(true)
     } catch ProxyError.signedOut {
       try await stop()
       throw ConnectionIssue.invalidGrant
@@ -351,10 +377,13 @@ public actor AccessAgent {
     view.origin = binding.origin
     view.project = binding.project
     view.projectID = binding.projectID
-    view.port = proxy.port
-    view.state = proxy.state
+    let signal = proxy.observation
+    gateway.observe(signal.state, responseAt: signal.responseAt, issue: &issue)
+    view.issue = issue
+    view.port = signal.port
+    view.state = signal.state
     current.update(view.state)
-    view.reachable = reachable
+    view.reachable = signal.state == .offline ? false : gateway.value
     do {
       let info = try settings.status()
       let responses = await vault.responses

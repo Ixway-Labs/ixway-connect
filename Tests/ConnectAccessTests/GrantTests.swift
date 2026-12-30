@@ -282,3 +282,72 @@ private final class LockedStore: AccessSecretStore, @unchecked Sendable {
   let stopped = await vault.responses
   #expect(stopped.isEmpty)
 }
+
+@Test func onlyNewGatewayResponsesClearFailedChecks() {
+  var gateway = GatewayReachability()
+  let first = ContinuousClock.now
+  let failed = first + .seconds(1)
+  let recovered = failed + .seconds(1)
+  var issue: ConnectionIssue? = .unavailable
+  gateway.record(false, at: failed)
+  for timestamp in [nil, first, failed] {
+    gateway.observe(.ready, responseAt: timestamp, issue: &issue)
+    #expect(gateway.value == false && issue == .unavailable)
+  }
+  for state in [AccessState.offline, .signedOut, .stopped] {
+    gateway.observe(state, responseAt: recovered, issue: &issue)
+    #expect(gateway.value == false && issue == .unavailable)
+  }
+  gateway.observe(.ready, responseAt: recovered, issue: &issue)
+  #expect(gateway.value == true && issue == nil)
+}
+
+@Test func reachabilityIsIndependentOfGrantAndSettingsRecovery() {
+  let now = ContinuousClock.now
+  var gateway = GatewayReachability()
+  for other in [ConnectionIssue.invalidGrant, .expired, .uncertain, .keychain, .pendingRecovery] {
+    var issue: ConnectionIssue? = other
+    gateway.record(false, at: now)
+    gateway.observe(.ready, responseAt: now + .seconds(1), issue: &issue)
+    #expect(gateway.value == true && issue == other)
+  }
+  var reopened = GatewayReachability()
+  var issue: ConnectionIssue?
+  reopened.observe(.ready, responseAt: nil, issue: &issue)
+  #expect(reopened.value == nil)
+  reopened.observe(.ready, responseAt: now, issue: &issue)
+  #expect(reopened.value == true)
+}
+
+@Test func replacingAnExpiredAccountKeepsTheNewStoppedSessionIndependent() async throws {
+  let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+  try FileManager.default.createDirectory(
+    at: home, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+  defer { try? FileManager.default.removeItem(at: home) }
+  let store = MemoryStore()
+  let agent = AccessAgent(secrets: store, home: home, environment: [:])
+  let api = Server()
+  func saveStopped(_ grant: Grant) throws {
+    var binding = try Binding(grant)
+    binding.enabled = false
+    _ = try LocalIdentity(
+      keyID: binding.localID, scope: binding.scope(), store: store, create: true)
+    store.write(try JSONEncoder().encode(grant), for: binding.slot)
+    try binding.save(to: store)
+  }
+  let fresh = try JSONDecoder().decode(Grant.self, from: await api.grant(1))
+  let past = Int64(Date().timeIntervalSince1970) - 60
+  let expired = Grant(
+    issuer: fresh.issuer, projectID: UUID(), projectName: "Previous", expiresAt: past,
+    grantExpiresAt: past, refreshToken: fresh.refreshToken, traceToken: nil, tools: fresh.tools)
+  try saveStopped(expired)
+  let old = await agent.perform(.retrySession)
+  #expect(old.issue == .expired && old.port == nil)
+  let removed = await agent.perform(.forget)
+  #expect(removed.project == nil && removed.canUnregister)
+  try saveStopped(fresh)
+  let current = await agent.perform(.retrySession)
+  #expect(current.projectID == fresh.projectID && current.issue == nil)
+  #expect(!current.revoked && current.port == nil && current.reachable == nil)
+  #expect(await api.calls == 0)
+}

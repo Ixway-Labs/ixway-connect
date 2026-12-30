@@ -97,6 +97,14 @@ struct Dashboard: View {
             } else if access.project == nil {
               signIn
             } else {
+              if access.issue == .expired {
+                Text(
+                  "Restore your tools and remove local access under Service, then sign in again.")
+              } else if access.state == .signedOut && access.port != nil && access.issue == nil {
+                Label(
+                  "Check access with Doctor. If it passes, check the login in your tool.",
+                  systemImage: "exclamationmark.triangle")
+              }
               connection
             }
           }
@@ -139,7 +147,14 @@ struct Dashboard: View {
     if access.operationPending { return "Checking last action" }
     if access.awaitingBrowser { return "Waiting for browser" }
     if access.project == nil { return "Service on" }
+    if access.revoked { return "Access revoked" }
+    if access.credentialMissing { return "Credential missing" }
+    if access.issue == .expired { return "Access expired" }
+    if access.issue == .invalidGrant { return "Access declined" }
+    if access.issue == .uncertain || access.issue == .wrongScope { return "Check access" }
     if access.port == nil { return "Proxy stopped" }
+    // A tool request may have been rejected by its own provider login.
+    if access.state == .signedOut { return "Check access" }
     if access.state == .offline || access.reachable == false { return "Gateway unavailable" }
     return "Proxy running"
   }
