@@ -117,15 +117,24 @@ your operator.
 
 ## Pause, withdraw and recover
 
-- **Pause** (Shift–Command–P), **Drain** and **Stop** cancel any queued
-  preparation or offer. Pause closes new admissions. Drain refuses new
-  work while existing work may finish. If a report or worker acknowledgment
-  is pending, all three close the session. In that case the worker may
-  never receive the drain command. Keep any uncertain work on hold and
-  check it by its original attempt ID. If inventory may have
-  arrived, check with your operator before requesting another session.
-  The app never resends an uncertain report. If the report was refused,
-  check gateway access and your enrollment before reconnecting.
+- **Pause** (Shift–Command–P), **Drain** and **Stop** cancel queued
+  preparation and refuse new work on this Mac. After an offer, Pause and
+  Drain end that offer for this session. Existing work may finish. To
+  share again, review unfinished work with your operator, choose **Stop**
+  and request a fresh session and approvals.
+- If you press **Pause** or **Drain** again while waiting for either
+  reply, the app keeps only the latest of those requests to send next.
+  The session can stay open with new work blocked. The worker tries at
+  most once to notify the gateway that a confirmed offer has ended.
+  Even after the worker confirms local withdrawal, the gateway may still
+  show this Mac as available.
+- If inventory, an offer or an availability update is awaiting a reply,
+  all three controls close the session. The worker may never receive
+  the drain command. Keep uncertain work on hold. Before requesting
+  another session, ask your operator to check each original attempt ID
+  and whether any pending inventory arrived. The app never resends an
+  uncertain report. If the report was refused, check gateway access
+  and your enrollment before reconnecting.
 - During installation, loading or binding, **Pause**, **Drain** and **Stop**
   withdraw the session. Inspect the installation and process state before
   continuing. Loss of a reply leaves the outcome unknown. Do not repeat

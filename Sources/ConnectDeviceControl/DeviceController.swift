@@ -72,7 +72,7 @@ public enum DeviceProblem: Equatable, Sendable {
     case .runtimeReview:
       "Check the local plan, idle policy and independent approvals. Send fresh inventory if the review has expired. Admission remains closed."
     case .runtimeUnknown:
-      "The worker did not confirm a safe result. Do not repeat the action. Verify the local runtime and reconcile any outstanding work with your operator."
+      "Sharing is off on this Mac. The worker did not confirm the outcome. Do not retry. Check the local runtime and reconcile unfinished work with your operator before requesting a fresh session."
     case .noWorker:
       "A current worker, reviewed deployment and reconciled prior work are required. Admission remains closed."
     }
@@ -157,8 +157,12 @@ public enum DeviceProblem: Equatable, Sendable {
     }
   }
 
+  private var runtimeOutcomePending: Bool {
+    runtimeAction != nil || handoff?.awaitingAvailability == true
+  }
+
   private func endIdleReview(_ error: Error) {
-    let uncertain = runtimeAction != nil || error as? EnrollmentError == .uncertain
+    let uncertain = runtimeOutcomePending || error as? EnrollmentError == .uncertain
     let pending = inventoryDelivery == .pending || inventoryDelivery == .uncertain
     close(.stopped)
     problem = pending ? .unknown : (uncertain ? .runtimeUnknown : .runtimeReview)
@@ -483,7 +487,14 @@ public enum DeviceProblem: Equatable, Sendable {
       stop()
     } else {
       idlePlan = nil
+      // Pause clears the pending sequence. Preserve the owner's withdrawal
+      // choice at the site even if the worker cannot confirm the report.
+      let interrupted = handoff?.awaitingAvailability == true
       handoff?.pause(drain: drain)
+      if interrupted {
+        close(.stopped)
+        problem = .runtimeUnknown
+      }
     }
   }
 
@@ -534,7 +545,8 @@ public enum DeviceProblem: Equatable, Sendable {
 
   public func stop() {
     let uncertain = awaitingReceipt || inventoryDelivery == .pending
-    let pending = runtimeAction != nil
+    // Closing the window can call Stop again after the session closed.
+    let pending = runtimeOutcomePending || problem == .runtimeUnknown
     close(.stopped)
     if uncertain { problem = .unknown }
     if pending { problem = .runtimeUnknown }

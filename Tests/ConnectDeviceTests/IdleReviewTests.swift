@@ -540,7 +540,10 @@ private func idleChoices(activate: Bool = true) -> IdleChoices {
   }
 }
 
-@Test @MainActor func idleExpiryDrainDuringPendingSampleRetiresInsteadOfReopening() async throws {
+@Test(arguments: [DeviceWithdrawal.paused, .draining, .stopped])
+@MainActor func idleExpiryOwnerWithdrawalDuringPendingSample(_ reason: DeviceWithdrawal)
+  async throws
+{
   let site = IdleSite()
   let (scene, handoff, plan) = try await idleScenario(site)
   let d = scene.device
@@ -554,16 +557,58 @@ private func idleChoices(activate: Bool = true) -> IdleChoices {
   await scene.child.delayNext("sample")
   d.check()
   try await scene.waitFor { await scene.child.waiting }
-  d.drain()
+  switch reason {
+  case .paused: d.pause()
+  case .draining: d.drain()
+  default: d.stop()
+  }
+  #expect(!d.active)
+  #expect(d.problem == .runtimeUnknown)
   #expect(!handoff.allowsNewWork(identity: identity))
-  #expect(site.stopped.contains(.draining))
+  #expect(site.stopped.contains(reason))
   #expect(site.stopped.last == .stopped)
+  d.stop()  // The window also calls Stop on dismissal.
+  #expect(d.problem == .runtimeUnknown)
   await scene.child.release()
+  await Task.yield()
   d.check()
   #expect(!d.active)
+  #expect(d.problem == .runtimeUnknown)
   #expect(handoff.state == .stopped)
   #expect(await !scene.child.operations.contains("drain"))
+  #expect(await scene.child.operations.filter { $0 == "pause" }.count == 1)
   #expect(site.publications == [true, false])
+}
+
+@Test @MainActor func idleExpiryRepeatedWithdrawalKeepsTheOfferClosed() async throws {
+  let site = IdleSite()
+  let (scene, handoff, plan) = try await idleScenario(site)
+  let d = scene.device
+  d.queueRuntime(plan, choices: idleChoices())
+  scene.readings.idle = true
+  d.check()
+  try await scene.waitFor { site.pending != nil }
+  let identity = try await approveBoot(site, scene, handoff, plan)
+  try await scene.waitFor { d.idleStage == .offered || !d.active }
+  try #require(handoff.state == .offering)
+  await scene.child.delayNext("pause")
+  d.pause()
+  try await scene.waitFor { await scene.child.waiting }
+  d.drain()
+  #expect(!handoff.allowsNewWork(identity: identity))
+  #expect(d.active && d.problem == nil)
+  await scene.child.release()
+  try await scene.waitFor { scene.link.pipeReady || !d.active }
+  d.resumeWhenIdle()
+  d.check()
+  #expect(d.active && d.problem == nil)
+  #expect(handoff.state == .draining)
+  #expect(!handoff.allowsNewWork(identity: identity))
+  #expect(site.publications == [true])
+  #expect(await scene.child.operations.contains("drain"))
+  #expect(await scene.child.operations.filter { $0 == "resume" }.count == 1)
+  d.stop()
+  #expect(d.problem == nil)
 }
 
 @Test @MainActor func idleExpiryWhileActiveCannotHidePressureAndQueueAgain() async throws {
@@ -602,6 +647,7 @@ private func idleChoices(activate: Bool = true) -> IdleChoices {
       default: d.stop()
       }
       #expect(!d.active)
+      if action == "resume" { #expect(d.problem == .runtimeUnknown) }
       #expect(handoff.state == .stopped)
       #expect(!handoff.allowsNewWork(identity: identity))
       let before = site.publications
@@ -609,6 +655,7 @@ private func idleChoices(activate: Bool = true) -> IdleChoices {
       await scene.child.release()
       await Task.yield()
       d.check()
+      if action == "resume" { #expect(d.problem == .runtimeUnknown) }
       #expect(site.publications == before)
       #expect(!handoff.allowsNewWork(identity: identity))
       #expect(site.stopped.last == .stopped)

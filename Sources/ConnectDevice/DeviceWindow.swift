@@ -362,11 +362,17 @@ struct DeviceWindow: View {
           title: "Revision, runtime and policy", text: String(decoding: identity, as: UTF8.self))
       }
     }
-    if handoff.state == .draining {
+    if model.idleStage == .offered, handoff.reason == .paused,
+      handoff.state == .paused || handoff.state == .draining
+    {
+      Text(
+        "This offer has ended on this Mac. The gateway may still show it as available. Review unfinished work with your operator, then choose Stop and request a fresh session to share again."
+      )
+    } else if handoff.state == .draining {
       Text("No new work. Check unfinished attempts with your operator before ending this session.")
     } else if handoff.deploymentBound {
       if handoff.state == .confirming {
-        Text("The worker is checking this offer. You can pause or stop while you wait.")
+        Text("The worker is checking this offer. Pause, Drain or Stop will close this session.")
       } else if handoff.state == .waiting || handoff.state == .offering {
         Text(handoff.reason.guidance)
       } else {

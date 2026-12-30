@@ -53,6 +53,7 @@ public enum SharingState: Equatable, Sendable {
   public private(set) var deploymentID: String?
   public var deploymentBound: Bool { deploymentID != nil }
   public var reviewedIdentity: Data? { identity }
+  var awaitingAvailability: Bool { pending != nil }
   private weak var link: (any DeviceLink)?
   private var identity: Data?
   private let latch: SessionLatch
