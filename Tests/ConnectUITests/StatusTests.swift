@@ -146,6 +146,7 @@ import Testing
   #expect(view.offersProxySetup)
   #expect(!view.canReviewTools)
   view.port = 46784
+  view.state = .ready
   #expect(view.canReviewTools)
   #expect(!view.canApplyReview)
   view.reviewID = UUID()
@@ -156,4 +157,156 @@ import Testing
     #expect(!blocked.canReviewTools)
     #expect(!blocked.canApplyReview)
   }
+}
+
+private func tool(
+  _ id: String, needsReview: Bool? = nil, configured: Bool = true, changed: Bool = false
+) -> ToolSummary {
+  ToolSummary(
+    id: id, model: "example", login: "gateway", configured: configured, changed: changed,
+    remoteEndpoint: "https://gateway.example", instructions: "", lastResponse: nil,
+    needsReview: needsReview)
+}
+
+@Test func startingWaitsForEveryOlderToolButRenewalStaysAvailable() {
+  var view = AccessView()
+  view.project = "Example"
+  view.expires = .now.addingTimeInterval(-60)
+  view.grantExpires = .now.addingTimeInterval(3600)
+  let claude = tool("claude-code", needsReview: true)
+  view.tools = [tool("codex", needsReview: true), claude]
+  #expect(view.offersProxySetup)
+  #expect(!view.canStartProxy)
+  #expect(view.retryGuidance?.contains("Codex and Claude Code") == true)
+
+  let restored = tool("codex", needsReview: false, configured: false)
+  view.tools = [restored, claude]
+  #expect(!view.canStartProxy)
+  #expect(!view.canReviewTools)
+  #expect(view.retryGuidance?.contains("Claude Code") == true)
+  #expect(view.retryGuidance?.contains("Codex") == false)
+
+  view.tools = [restored, tool("claude-code", needsReview: false, configured: false)]
+  #expect(view.canStartProxy)
+  #expect(!view.canReviewTools)
+  #expect(view.retryGuidance == nil)
+  view.operationPending = true
+  #expect(!view.canStartProxy)
+  view.operationPending = false
+  view.port = 46785
+  view.state = .ready
+  #expect(!view.canStartProxy)
+  #expect(view.canReviewTools)
+}
+
+@Test func olderSettingsBlockAnOpenReviewIndependentlyOfOtherChanges() {
+  var view = AccessView()
+  view.project = "Example"
+  view.grantExpires = .now.addingTimeInterval(3600)
+  view.port = 46785
+  view.state = .ready
+  view.reviewID = UUID()
+  view.tools = [tool("codex", changed: true), tool("claude-code", needsReview: false)]
+  #expect(view.canApplyReview)
+  view.tools[1] = tool("claude-code", needsReview: true)
+  #expect(!view.canReviewTools)
+  #expect(!view.canApplyReview)
+  #expect(view.retryGuidance?.contains("start") == false)
+  #expect(view.toolsToRestore.map(\.id) == ["claude-code"])
+}
+
+@MainActor @Test func retryGuidanceRespectsAccessLossRecoveryAndFileConflicts() {
+  let model = AccessModel()
+  model.registered = true
+  model.view.project = "Example"
+  model.view.grantExpires = .now.addingTimeInterval(3600)
+  model.view.issue = .conflict
+  model.view.tools = [tool("codex", needsReview: true)]
+  let dashboard = Dashboard(model: model)
+  #expect(dashboard.accessProblem?.contains("lost response") == true)
+  model.view.revoked = true
+  #expect(dashboard.accessProblem?.contains("revoked") == true)
+  model.view.revoked = false
+  model.view.credentialMissing = true
+  #expect(dashboard.accessProblem == ConnectionIssue.stale.message)
+  model.view.credentialMissing = false
+  for flag in [\AccessView.revoked, \.credentialMissing, \.recovery] {
+    model.view[keyPath: flag] = true
+    #expect(!model.view.canStartProxy)
+    #expect(model.view.retryGuidance == nil)
+    model.view[keyPath: flag] = false
+  }
+  model.view.grantExpires = .now
+  #expect(!model.view.canStartProxy)
+  #expect(model.view.retryGuidance == nil)
+  #expect(dashboard.accessProblem?.contains("restore") == true)
+  model.view.tools = [tool("codex", needsReview: true, changed: true)]
+  #expect(dashboard.accessProblem == ConnectionIssue.conflict.message)
+}
+
+@MainActor @Test func reviewHeadingNamesOnlyTheFilesBeingApproved() {
+  let model = AccessModel()
+  model.view.tools = [tool("codex"), tool("claude-code")]
+  let changes = Changes(model: model)
+  #expect(changes.title == "Review local settings")
+  model.view.review = [
+    ReviewRow(id: "claude-code", file: "settings.json", endpoint: "", notices: [])
+  ]
+  #expect(changes.title == "Review Claude Code")
+  model.view.review.append(ReviewRow(id: "codex", file: "config.toml", endpoint: "", notices: []))
+  #expect(changes.title == "Review Claude Code and Codex")
+}
+
+@MainActor @Test func aSavedProjectAloneCannotEstablishGrantReadiness() {
+  let model = AccessModel()
+  model.registered = true
+  model.view.project = "Example"
+  model.view.origin = "https://gateway.example"
+  let dashboard = Dashboard(model: model)
+  for issue in [ConnectionIssue.uncertain, .wrongScope, .keychain] {
+    model.view.issue = issue
+    #expect(!model.view.grantExpired)
+    #expect(!model.view.hasLocalGrant)
+    #expect(!model.view.offersProxySetup)
+    #expect(!model.view.canStartProxy)
+    #expect(dashboard.accessProblem?.contains("browser") == true)
+  }
+  #expect(dashboard.accessProblem?.contains("Unlock") == true)
+  model.view.issue = .uncertain
+  #expect(dashboard.accessProblem?.contains("Revoke") == true)
+  model.view.tools = [tool("codex", needsReview: true)]
+  model.view.issue = .conflict
+  #expect(model.view.retryGuidance == nil)
+  #expect(dashboard.accessProblem?.contains("browser") == true)
+  model.view.tools = []
+  model.view.port = 46786
+  model.view.state = .ready
+  model.view.reviewID = UUID()
+  #expect(!model.view.canReviewTools)
+  #expect(!model.view.canApplyReview)
+}
+
+@Test func onlyAReadyProxyCanStartAReviewButApplyCanRecheckTheRoute() {
+  var view = AccessView()
+  view.project = "Example"
+  view.grantExpires = .now.addingTimeInterval(3600)
+  view.expires = .now.addingTimeInterval(-60)
+  view.port = 46787
+  for state in [AccessState.offline, .signedOut] {
+    view.state = state
+    view.reviewID = nil
+    #expect(view.offersProxySetup)
+    #expect(!view.canStartProxy)
+    #expect(!view.canReviewTools)
+    #expect(!view.canApplyReview)
+    view.reviewID = UUID()
+    #expect(view.canApplyReview)
+  }
+  view.state = .ready
+  #expect(view.canReviewTools)
+  #expect(view.canApplyReview)
+  view.port = nil
+  view.state = .stopped
+  #expect(!view.canReviewTools)
+  #expect(!view.canApplyReview)
 }

@@ -40,7 +40,7 @@ enum Decision: Identifiable {
     case .unregister:
       "The per-user service will stop and no longer run at login. You can then move Ixway Connect to the Trash."
     case .restore:
-      "Restore the original files if they still match your last approved changes. Restart these tools afterward. Your gateway grant stays active unless revoked separately."
+      "Close the selected tools first. Connect restores their previous settings only if the files still match your approved changes. This leaves gateway access unchanged."
     }
   }
 }

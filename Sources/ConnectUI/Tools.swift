@@ -5,13 +5,13 @@ extension Dashboard {
   @ViewBuilder var tools: some View {
     let available = access.tools.filter { !$0.configured }
     heading("Tool settings")
-    if !available.isEmpty && !access.grantExpired {
+    if !available.isEmpty && access.offersProxySetup {
       Text(
         "Review your changes before saving. A shell, project folder or managed setting can override the files visible to this service. Verify each route from your usual working directory."
       )
       .foregroundStyle(.secondary)
     }
-    if available.count > 1 && !access.grantExpired {
+    if available.count > 1 && access.offersProxySetup {
       Button("Review both tools…") { model.send(.review(available.map(\.id))) }
         .buttonStyle(.borderedProminent).disabled(!access.canReviewTools)
     }
@@ -28,7 +28,7 @@ extension Dashboard {
           if tool.configured {
             if tool.needsReview == true {
               Label(
-                "The proxy is paused. Close and disconnect tools with older settings, then start the proxy and review the new retry settings.",
+                "Older retry settings. Close this tool before disconnecting.",
                 systemImage: "exclamationmark.triangle")
             } else if let when = tool.lastResponse {
               Label("Upstream response at \(when.formatted())", systemImage: "checkmark.circle")
@@ -38,7 +38,7 @@ extension Dashboard {
                   .secondary)
             }
             Button("Disconnect \(toolName(tool.id))…") { decision = .restore([tool.id]) }
-          } else if !access.grantExpired {
+          } else if access.offersProxySetup {
             Button("Review \(toolName(tool.id))…") { model.send(.review([tool.id])) }
               .disabled(!access.canReviewTools)
           }
@@ -56,16 +56,22 @@ extension Dashboard {
 
 struct Changes: View {
   @Bindable var model: AccessModel
+
+  var title: String {
+    let names = model.view.review.map { toolName($0.id) }
+    return names.isEmpty ? "Review local settings" : "Review " + names.joined(separator: " and ")
+  }
+
   var body: some View {
     VStack(alignment: .leading, spacing: 15) {
-      heading("Review local settings")
+      heading(title)
       if model.view.grantExpired {
         Text(
           "Gateway access expired. Cancel this review. In Service, restore any connected tools and remove local access."
         )
       } else {
         Text(
-          "Close these tools before saving. Connect adds a different local credential to each file and keeps the original for restoration."
+          "Close each listed tool before saving. Connect adds a separate local credential to each file and keeps any originals for restoration."
         )
       }
       ScrollView {

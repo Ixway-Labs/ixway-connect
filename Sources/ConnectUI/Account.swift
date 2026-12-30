@@ -7,22 +7,90 @@ import SwiftUI
 extension AccessView {
   var grantExpired: Bool { grantExpires.map { $0 <= .now } ?? false }
 
-  var offersProxySetup: Bool {
-    project != nil && !revoked && !credentialMissing && !recovery && !grantExpired
+  // A project can survive an interrupted renewal or a failed Keychain read.
+  // Only a loaded grant supplies a deadline and can be revoked from this Mac.
+  var hasLocalGrant: Bool {
+    project != nil && grantExpires != nil && !revoked && !credentialMissing
   }
 
-  var canReviewTools: Bool { offersProxySetup && port != nil && !operationPending }
-  var canApplyReview: Bool { canReviewTools && reviewID != nil }
+  var offersProxySetup: Bool {
+    hasLocalGrant && !recovery && !grantExpired
+  }
+
+  var toolsToRestore: [ToolSummary] {
+    tools.filter { $0.configured && $0.needsReview == true }
+  }
+
+  // An older configuration blocks the whole proxy, even after a partial restore.
+  // Renewal and stopping a running proxy remain independent.
+  private var readyForSetup: Bool {
+    offersProxySetup && !operationPending && toolsToRestore.isEmpty
+  }
+
+  var canStartProxy: Bool { readyForSetup && port == nil }
+  var canReviewTools: Bool { readyForSetup && port != nil && state == .ready }
+
+  // Apply checks the live route with Doctor before it revalidates the plan.
+  var canApplyReview: Bool {
+    readyForSetup && port != nil && state != .stopped && reviewID != nil
+  }
+
+  var retryGuidance: String? {
+    let affected = toolsToRestore
+    guard offersProxySetup, !affected.isEmpty else { return nil }
+    let names = affected.map { toolName($0.id) }.joined(separator: " and ")
+    let next =
+      if port == nil {
+        "start the proxy and review"
+      } else if state == .ready {
+        "review"
+      } else {
+        "run Doctor before reviewing"
+      }
+    return
+      "Close \(names). Disconnect \(affected.count == 1 ? "it" : "both") below, then \(next) the new retry settings."
+  }
 }
 
 extension Dashboard {
   var accessProblem: String? {
     if let error = model.serviceError { return error }
+    // Startup checks retry settings before it checks the grant deadline.
+    let retryConflict =
+      access.issue == .conflict && !access.recovery
+      && !access.toolsToRestore.isEmpty && !access.tools.contains(where: \.changed)
+    if access.project != nil && !access.revoked && !access.credentialMissing
+      && !access.recovery && access.grantExpires == nil
+    {
+      switch access.issue {
+      case .uncertain:
+        return
+          "A credential change could not be confirmed. Revoke this connection in your browser. In Service, restore connected tools and remove local access before signing in again."
+      case .wrongScope:
+        return
+          "The approved project or tools changed. Check Personal connections in your browser. In Service, restore connected tools and remove local access before signing in again."
+      case .keychain:
+        return
+          "Connect could not read your grant. Unlock your login Keychain and choose Check status. You can also check Personal connections in your browser."
+      default:
+        if access.issue == nil || retryConflict {
+          return
+            "Connect could not verify your grant. Check Personal connections in your browser and revoke this connection before signing in again."
+        }
+      }
+    }
     if access.project != nil && access.grantExpired && !access.revoked && !access.credentialMissing
-      && (access.issue == nil || access.issue == .expired)
+      && (access.issue == nil || access.issue == .expired || retryConflict)
     {
       return
         "Gateway access expired. In Service, restore any connected tools and remove local access. Then sign in again."
+    }
+    if retryConflict {
+      if access.revoked {
+        return "Gateway access was revoked. Restore your connected tools in Service."
+      }
+      if access.credentialMissing { return ConnectionIssue.stale.message }
+      return "Older tool settings could repeat a request after a lost response."
     }
     return access.issue?.message
   }
@@ -147,6 +215,7 @@ extension Dashboard {
     VStack(alignment: .leading, spacing: 9) {
       heading(access.project ?? "Your project")
       Text(access.origin ?? "").textSelection(.enabled)
+      if !access.hasLocalGrant, let origin = access.origin { personal(origin) }
       if let id = access.projectID {
         Text(id.uuidString.lowercased()).font(.caption.monospaced()).textSelection(.enabled)
           .foregroundStyle(.secondary)
@@ -158,7 +227,7 @@ extension Dashboard {
           Text("Renewable until \(grant.formatted())")
         }
       }
-      if let expiry = access.expires {
+      if access.hasLocalGrant, let expiry = access.expires {
         if expiry <= .now {
           Text("Credential expired \(expiry.formatted())")
         } else {
@@ -166,7 +235,7 @@ extension Dashboard {
         }
       }
       Text(
-        access.expires == nil
+        !access.hasLocalGrant || access.expires == nil
           ? "Check trace permission in the browser"
           : access.traces ? "Trace permission granted" : "Trace permission off"
       )
@@ -180,6 +249,7 @@ extension Dashboard {
             Button("Stop proxy") { model.send(.stop) }
           } else {
             Button("Start proxy") { model.send(.start) }
+              .disabled(!access.canStartProxy)
           }
           if access.offersProxySetup {
             Button("Run doctor") { model.send(.diagnose) }
@@ -188,7 +258,9 @@ extension Dashboard {
           }
         }
       }
-      if access.offersProxySetup {
+      if let guidance = access.retryGuidance {
+        Label(guidance, systemImage: "exclamationmark.triangle")
+      } else if access.offersProxySetup {
         Text(
           "Doctor checks each model through the local proxy without generating text. It can renew expiring access."
         )
@@ -203,12 +275,12 @@ extension Dashboard {
     }
     Divider()
     if access.recovery {
-      Text("Recover the interrupted settings change before starting the proxy.")
+      Text("Recover the interrupted settings change before continuing.")
       Button("Recover settings") { model.send(.recover) }
     } else {
       tools
     }
-    if let origin = access.origin { personal(origin) }
+    if access.hasLocalGrant, let origin = access.origin { personal(origin) }
   }
 
   @ViewBuilder var service: some View {
@@ -228,7 +300,7 @@ extension Dashboard {
           Text(origin).textSelection(.enabled)
           personal(origin)
         }
-        if !access.revoked && !access.credentialMissing {
+        if access.hasLocalGrant {
           Button("Revoke gateway access…", role: .destructive) { decision = .revoke }
         }
         let connected = access.tools.filter(\.configured).map(\.id)
