@@ -27,6 +27,7 @@ defmodule IxwayWorker.Channel do
   defstruct [:worker, :pair, :identity]
   @opaque t :: %__MODULE__{}
   @type error :: {:error, atom()}
+  @type window :: %{deadline: integer(), valid?: (-> boolean())}
   @keys ~w(host port server server_sha256 root installation_id device_id public_key_sha256 current?)a
   @callbacks ~w(admit reconcile serve)a
   @setup_ms 300_000
@@ -71,7 +72,15 @@ defmodule IxwayWorker.Channel do
 
   def install(_, _), do: {:error, :untrusted_leaf}
 
-  @doc "Consume one authenticated enrollment receipt and independently reviewed deployment."
+  @doc """
+  Hold the installed key for one independently current receipt without dialing.
+  The local window checks only time and key lifetime. It grants no authority.
+  A subsequent connect must present the same receipt and cannot renew the window.
+  """
+  @spec accept(pid(), map()) :: {:ok, window()} | error()
+  def accept(channel, receipt), do: call(channel, {:accept, receipt})
+
+  @doc "Use one authenticated enrollment receipt and independently reviewed deployment."
   @spec connect(channel :: pid(), receipt :: map(), identity :: map(), callbacks :: keyword()) ::
           :ok | error()
   def connect(channel, receipt, identity, callbacks),
@@ -126,7 +135,8 @@ defmodule IxwayWorker.Channel do
        key: Authority.key(),
        leaf: nil,
        worker: nil,
-       deadline: mono() + @setup_ms,
+       clock: &clock/0,
+       deadline: System.monotonic_time(:millisecond) + @setup_ms,
        guard: nil,
        identity: nil
      }}
@@ -136,10 +146,10 @@ defmodule IxwayWorker.Channel do
   def handle_call(:close, _, state), do: {:stop, :normal, :ok, state}
 
   def handle_call(:public, _, %{key: %{public: point}} = state),
-    do: {:reply, {:ok, point}, state}
+    do: {:reply, if(live?(state), do: {:ok, point}, else: {:error, :expired}), state}
 
   def handle_call({:certification, token, digest}, _, %{leaf: nil, worker: nil} = state) do
-    if mono() < state.deadline do
+    if live?(state) do
       config = state.config
 
       message =
@@ -163,27 +173,31 @@ defmodule IxwayWorker.Channel do
   end
 
   def handle_call({:install, der}, _, %{key: key, leaf: nil, worker: nil} = state) do
-    if mono() < state.deadline and certified?(der, key.public, state.config.root) do
-      {:reply, {:ok, Authority.fingerprint(der)}, %{state | leaf: der}}
+    {mono, wall} = state.clock.()
+
+    with true <- mono < state.deadline,
+         {:ok, expires} <- certified(der, key.public, state.config.root, wall) do
+      leaf = %{der: der, start: wall, expires: expires, deadline: mono + (expires - wall)}
+      {:reply, {:ok, Authority.fingerprint(der)}, %{state | leaf: leaf}}
     else
-      {:reply, {:error, :untrusted_leaf}, state}
+      _ -> {:reply, {:error, :untrusted_leaf}, state}
+    end
+  end
+
+  def handle_call({:accept, receipt}, _, %{guard: nil, worker: nil} = state) do
+    case hold(state, receipt) do
+      {:ok, held} -> {:reply, {:ok, Map.take(held.guard, [:deadline, :valid?])}, held}
+      :error -> {:reply, {:error, :invalid_session}, state}
     end
   end
 
   def handle_call({:connect, receipt, identity, callbacks}, _, %{worker: nil} = state) do
-    with true <- matching?(state, receipt, identity, callbacks),
-         guard = guard(state.config.current?, receipt),
-         true <- guard.active?.(),
-         {:ok, pid} <- dial(state, receipt, identity, callbacks, guard) do
-      {:reply, :ok,
-       %{
-         state
-         | key: nil,
-           worker: pid,
-           identity: identity,
-           guard: guard,
-           deadline: guard.deadline
-       }}
+    with true <- matching?(state.config, receipt, identity, callbacks),
+         {:ok, held} <- hold(state, receipt) do
+      case dial(held, receipt, identity, callbacks) do
+        {:ok, pid} -> {:reply, :ok, %{held | key: nil, worker: pid, identity: identity}}
+        _ -> {:reply, {:error, :invalid_session}, held}
+      end
     else
       _ -> {:reply, {:error, :invalid_session}, state}
     end
@@ -202,7 +216,7 @@ defmodule IxwayWorker.Channel do
 
   @impl true
   def handle_info(:check, state) do
-    if mono() < state.deadline and (is_nil(state.guard) or state.guard.active?.()) do
+    if live?(state) do
       Process.send_after(self(), :check, @tick)
       {:noreply, state}
     else
@@ -213,11 +227,10 @@ defmodule IxwayWorker.Channel do
   def handle_info({:EXIT, worker, _}, %{worker: worker} = state), do: {:stop, :normal, state}
 
   @impl true
-  def terminate(_, %{worker: nil}), do: :ok
-
   def terminate(_, state) do
-    state.guard.retire.()
-    GenServer.stop(state.worker, :normal, 2500)
+    if state.guard, do: state.guard.retire.()
+    if state.worker, do: GenServer.stop(state.worker, :normal, 2500)
+    :ok
   catch
     :exit, _ -> :ok
   end
@@ -225,22 +238,54 @@ defmodule IxwayWorker.Channel do
   @impl true
   def format_status(status), do: Map.new(status, fn {key, _} -> {key, :redacted} end)
 
-  defp matching?(%{config: cfg, leaf: leaf} = state, receipt, identity, callbacks) do
-    mono() < state.deadline and is_binary(leaf) and Wire.current?(identity, receipt) and
-      receipt["fence"]["installation_id"] == cfg.installation_id and
-      receipt["fence"]["device_id"] == cfg.device_id and
-      receipt["public_key_sha256"] == cfg.public_key_sha256 and
-      receipt["channel_sha256"] == Authority.fingerprint(leaf) and
-      identity["resource_id"] == "mac-" <> cfg.device_id and
-      (receipt["expires_at_ms"] - now()) in 1..900_000 and
+  defp live?(%{guard: nil} = state) do
+    {mono, wall} = state.clock.()
+
+    mono < state.deadline and
+      (is_nil(state.leaf) or
+         (mono < state.leaf.deadline and wall >= state.leaf.start and wall < state.leaf.expires))
+  end
+
+  defp live?(state), do: state.guard.active?.()
+
+  # Direct callers can still connect during setup. Once authenticated, even
+  # an unsuccessful dial leaves the receipt and both original limits fixed.
+  defp hold(%{guard: nil, config: cfg, leaf: leaf} = state, receipt) do
+    {mono, wall} = state.clock.()
+
+    with true <- not is_nil(leaf) and live?(state),
+         :ok <- Wire.validate(:receipt, receipt),
+         true <- receipt["fence"]["installation_id"] == cfg.installation_id,
+         true <- receipt["fence"]["device_id"] == cfg.device_id,
+         true <- receipt["public_key_sha256"] == cfg.public_key_sha256,
+         true <- receipt["channel_sha256"] == Authority.fingerprint(leaf.der),
+         remaining = receipt["expires_at_ms"] - wall,
+         true <- remaining in 1..900_000,
+         deadline = min(leaf.deadline, mono + remaining),
+         expires = min(leaf.expires, receipt["expires_at_ms"]),
+         guard = guard(cfg.current?, receipt, state.clock, wall, deadline, expires),
+         true <- guard.active?.() and live?(state) do
+      {:ok, %{state | guard: guard, deadline: deadline}}
+    else
+      _ -> :error
+    end
+  end
+
+  defp hold(%{guard: guard} = state, receipt) do
+    if guard.receipt === receipt and guard.active?.(), do: {:ok, state}, else: :error
+  end
+
+  defp matching?(cfg, receipt, identity, callbacks) do
+    Wire.current?(identity, receipt) and identity["resource_id"] == "mac-" <> cfg.device_id and
       Keyword.keyword?(callbacks) and Enum.sort(Keyword.keys(callbacks)) == @callbacks and
       is_function(callbacks[:admit], 1) and is_function(callbacks[:serve], 2) and
       is_function(callbacks[:reconcile], 2)
   end
 
-  defp dial(state, receipt, identity, callbacks, guard) do
+  defp dial(state, receipt, identity, callbacks) do
+    guard = state.guard
     cfg = state.config
-    tls = Authority.identity(state.leaf, state.key.key, cfg.root)
+    tls = Authority.identity(state.leaf.der, state.key.key, cfg.root)
     admit = callbacks[:admit]
 
     Transport.start_link(
@@ -262,25 +307,41 @@ defmodule IxwayWorker.Channel do
     )
   end
 
-  defp guard(current?, receipt) do
+  defp guard(current?, receipt, clock, start, deadline, expires) do
     owner = self()
-    flag = :atomics.new(1, [])
-    start = now()
-    deadline = mono() + (receipt["expires_at_ms"] - start)
-    retire = fn -> :atomics.put(flag, 1, 1) end
+    last = :atomics.new(1, [])
+    :atomics.put(last, 1, start)
+    retire = fn -> :atomics.put(last, 1, 0) end
+    valid? = fn -> Process.alive?(owner) and timely?(last, clock, deadline, expires) end
 
     active? = fn ->
-      if Process.alive?(owner) and :atomics.get(flag, 1) == 0 and now() >= start and
-           mono() < deadline and
-           authorized?(current?, receipt) and now() < receipt["expires_at_ms"] do
-        :atomics.get(flag, 1) == 0
+      if valid?.() and authorized?(current?, receipt) and valid?.() do
+        true
       else
         retire.()
         false
       end
     end
 
-    %{deadline: deadline, active?: active?, retire: retire}
+    %{receipt: receipt, deadline: deadline, valid?: valid?, active?: active?, retire: retire}
+  end
+
+  # The channel, transport and controller can sample concurrently. Never
+  # overwrite a withdrawal or mistake an older concurrent sample for rollback.
+  defp timely?(last, clock, deadline, expires) do
+    previous = :atomics.get(last, 1)
+    {mono, wall} = clock.()
+
+    if previous > 0 and wall >= previous and wall < expires and mono < deadline do
+      case :atomics.compare_exchange(last, 1, previous, wall) do
+        :ok -> true
+        0 -> false
+        _ -> timely?(last, clock, deadline, expires)
+      end
+    else
+      :atomics.put(last, 1, 0)
+      false
+    end
   end
 
   defp authorized?(current?, receipt) do
@@ -291,22 +352,22 @@ defmodule IxwayWorker.Channel do
     _, _ -> false
   end
 
-  defp certified?(der, point, root) do
+  defp certified(der, point, root, wall) do
     with true <- Authority.for?(der, :client) and not Authority.for?(der, :server),
          %DateTime{} = expiry <- Authority.expires(der),
-         true <- (DateTime.to_unix(expiry, :millisecond) - now()) in 1..86_400_000,
+         expires = DateTime.to_unix(expiry, :millisecond),
+         true <- (expires - wall) in 1..86_400_000,
          {:ok, {{_, {:ECPoint, ^point}, _}, _}} <-
            :public_key.pkix_path_validation(root, [der], []) do
-      true
+      {:ok, expires}
     else
-      _ -> false
+      _ -> :error
     end
   rescue
-    _ -> false
+    _ -> :error
   catch
-    _, _ -> false
+    _, _ -> :error
   end
 
-  defp now, do: System.system_time(:millisecond)
-  defp mono, do: System.monotonic_time(:millisecond)
+  defp clock, do: {System.monotonic_time(:millisecond), System.system_time(:millisecond)}
 end

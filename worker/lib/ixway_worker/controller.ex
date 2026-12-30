@@ -42,9 +42,17 @@ defmodule IxwayWorker.Controller do
 
   @doc "Start closed. Never create, reset, unlock or silently adopt a missing journal."
   @spec start(keyword()) :: {:ok, t()} | error()
-  def start(options) do
+  def start(options), do: start(options, :direct)
+
+  # The pipe backend never takes the direct reconciliation path, even
+  # while the owner is proposing a receipt and acceptance is still queued.
+  @doc false
+  @spec start_for_runtime(keyword()) :: {:ok, t()} | error()
+  def start_for_runtime(options), do: start(options, :pending)
+
+  defp start(options, registration) do
     with true <- Keyword.keyword?(options) and Enum.sort(Keyword.keys(options)) == @options,
-         cfg = Map.new(options),
+         cfg = Map.put(Map.new(options), :registration, registration),
          true <- Enum.all?(@callbacks, fn {name, n} -> is_function(cfg[name], n) end),
          true <- is_binary(cfg.journal_dir) and Keyword.keyword?(cfg.channel),
          true <- is_function(cfg.channel[:current?], 1),
@@ -87,6 +95,13 @@ defmodule IxwayWorker.Controller do
   @doc "Install one matching short-lived operator certificate."
   @spec install(t(), binary()) :: {:ok, String.t()} | error()
   def install(worker, der), do: call(worker, {:install, der})
+
+  @doc """
+  Let the runtime owner hold one accepted receipt before review. This checks the
+  independent checkpoint and keeps both transport and admission closed.
+  """
+  @spec accept(t(), map()) :: {:ok, Channel.window(), Journal.checkpoint()} | error()
+  def accept(worker, receipt), do: call(worker, {:accept, receipt})
 
   @doc "Inspect the pinned plan without installing, starting or loading its runtime."
   @spec preview(t(), keyword()) :: {:ok, map()} | error()
@@ -205,6 +220,7 @@ defmodule IxwayWorker.Controller do
          cfg: cfg,
          channel: channel,
          installed: false,
+         accepted: cfg.registration,
          runtime: nil,
          plan: nil,
          identity: nil,
@@ -248,6 +264,20 @@ defmodule IxwayWorker.Controller do
     reply(state, result)
   end
 
+  def handle_call(
+        {:accept, receipt},
+        {owner, _},
+        %{owner: owner, installed: true, accepted: :pending, gate: nil, runtime: nil} = state
+      ) do
+    with true <- Admission.allowed?(state.worker, state.cfg.consent?),
+         {:ok, head} <- Admission.check_head(state.journal, state.cfg),
+         {:ok, window} <- Channel.accept(state.channel, receipt) do
+      reply(%{state | accepted: receipt}, {:ok, window, head})
+    else
+      _ -> reply(state, {:error, :invalid_session})
+    end
+  end
+
   def handle_call(message, _, state) do
     if Admission.allowed?(state.worker, state.cfg.consent?) do
       dispatch(message, state)
@@ -269,7 +299,8 @@ defmodule IxwayWorker.Controller do
     end
   end
 
-  defp dispatch({:preview, opts}, %{installed: true, runtime: nil, gate: nil} = state) do
+  defp dispatch({:preview, opts}, %{installed: true, runtime: nil, gate: nil} = state)
+       when state.accepted != :pending do
     %{worker: worker, journal: journal, cfg: cfg} = state
 
     with true <- Keyword.keyword?(opts) and Enum.sort(Keyword.keys(opts)) == @runtime,
@@ -310,7 +341,8 @@ defmodule IxwayWorker.Controller do
        ) do
     %{worker: worker, cfg: cfg} = state
 
-    with true <- Wire.current?(id, receipt) and enrolled?(cfg.channel, id),
+    with true <- state.accepted == :direct or (not status_only and state.accepted === receipt),
+         true <- Wire.current?(id, receipt) and enrolled?(cfg.channel, id),
          true <- epoch in 1..9_007_199_254_740_991,
          {:ok, _} <- Admission.check_head(state.journal, cfg),
          {:ok, callbacks} <- bind(state, id, epoch, status_only),

@@ -3,7 +3,7 @@ Code.require_file("journal_helper.exs", __DIR__)
 defmodule IxwayWorker.Control.RuntimeTest do
   use ExUnit.Case, async: false
 
-  alias IxwayWorker.{Controller, Journal, JournalFixture}
+  alias IxwayWorker.{Channel, Controller, Journal, JournalFixture}
   alias IxwayWorker.Attachment.{Plan, Recipe}
   alias IxwayWorker.Control.{Identity, Runtime, Runtime.Policy, Session}
   alias Tether.Authority
@@ -207,6 +207,162 @@ defmodule IxwayWorker.Control.RuntimeTest do
     end
 
     Session.close(s)
+  end
+
+  test "an accepted receipt keeps an undialed key past setup for the idle wait only", c do
+    {s, receipt, channel, clock, mono} = long_session(c)
+    worker = s.handle.worker
+    assert {:ok, %{"current" => true}, s} = Session.handle(s, "session", %{"receipt" => receipt})
+
+    deadline = :sys.get_state(channel).deadline
+    assert deadline == mono + 900_000
+
+    for second <- [299, 301, 599, 600, 899] do
+      advance(clock, second)
+      send(channel, :check)
+      assert {:error, :invalid_state} = Channel.link(channel)
+      assert Session.open?(s)
+
+      assert {:ok, %{connected?: false, available?: false, fresh?: false}} =
+               Controller.status(worker)
+
+      assert [] == :ets.lookup(worker.table, :binding)
+      assert :sys.get_state(channel).deadline == deadline
+    end
+
+    assert {:error, :refused} = Runtime.accept(s.handle, receipt)
+    assert {:error, :invalid_state} = Controller.accept(worker, receipt)
+    advance(clock, 900)
+    refute Session.open?(s)
+    assert :ok = Session.close(s)
+  end
+
+  test "the session owner must accept while the independent checkpoint still matches", c do
+    {s, receipt} = installed(c)
+    worker = s.handle.worker
+    Host.put(:session, receipt)
+
+    assert {:error, :invalid_state} =
+             Task.async(fn -> Controller.accept(worker, receipt) end) |> Task.await()
+
+    Host.put(:checkpoint, {:ok, %{c.head | sequence: c.head.sequence + 1}})
+    assert :error = Session.handle(s, "session", %{"receipt" => receipt})
+    Host.put(:checkpoint, {:ok, c.head})
+    refute Runtime.current?(s.handle, receipt)
+    assert {:error, :refused} = Runtime.accept(s.handle, receipt)
+    assert :ok = Session.close(s)
+    assert Journal.inspect_head(c.directory) == {:ok, c.head}
+  end
+
+  test "a queued status-only dial cannot use the proposed session during acceptance", c do
+    {s, receipt} = installed(c)
+    h = s.handle
+    pid = h.worker.pid
+    Host.put(:session, receipt)
+
+    # Put the normal status-only request ahead of the owner's accept call.
+    # Resume the mailbox once the proposal is visible to channel callbacks.
+    :ok = :sys.suspend(pid)
+    request = :gen_server.send_request(pid, {:connect, receipt, identity(c), 1, true})
+
+    ready =
+      Task.async(fn ->
+        try do
+          JournalFixture.wait(fn ->
+            match?([{:context, %{phase: :accepting}}], :ets.lookup(h.table, :context))
+          end)
+
+          refute Runtime.current?(h, receipt)
+        after
+          :sys.resume(pid)
+        end
+      end)
+
+    assert {:ok, _, s} = Session.handle(s, "session", %{"receipt" => receipt})
+    Task.await(ready)
+    assert {:reply, {:error, :invalid_binding}} = :gen_server.wait_response(request, 1_000)
+    assert [] == :ets.lookup(h.worker.table, :binding)
+    assert Session.open?(s)
+    assert :ok = Session.close(s)
+  end
+
+  test "an undialed session cannot become a reconciliation link or survive withdrawal", c do
+    for loss <- [:missing, :changed, :offline, :revoked, :closed] do
+      s = active(c)
+      worker = s.handle.worker
+      channel = :sys.get_state(worker.pid).channel
+      watch = Process.monitor(channel)
+
+      assert {:error, :invalid_binding} =
+               Controller.connect_status(worker, s.receipt, identity(c), 1)
+
+      assert [] == :ets.lookup(worker.table, :binding)
+
+      case loss do
+        :missing -> Host.put(:checkpoint, {:error, :missing})
+        :changed -> Host.put(:checkpoint, {:ok, %{c.head | sequence: c.head.sequence + 1}})
+        :closed -> assert :ok = Channel.close(channel)
+        reason -> assert :ok = Controller.withdraw(worker, reason)
+      end
+
+      refute Session.open?(s)
+      Host.put(:checkpoint, {:ok, c.head})
+      refute Session.open?(s)
+      assert_receive {:DOWN, ^watch, :process, ^channel, :normal}, 1_000
+      assert :ok = Session.close(s)
+    end
+
+    assert Journal.inspect_head(c.directory) == {:ok, c.head}
+  end
+
+  test "a late receipt cannot rescue an installed key after setup", c do
+    {s, receipt, _, clock, _} = long_session(c)
+    advance(clock, 300)
+    assert :error = Session.handle(s, "session", %{"receipt" => receipt})
+    refute Runtime.current?(s.handle, receipt)
+    assert :ok = Session.close(s)
+  end
+
+  test "neither a stalled wall clock nor a stalled monotonic clock can prolong an idle session",
+       c do
+    for index <- [1, 2] do
+      {s, receipt, _, clock, _} = long_session(c)
+      assert {:ok, _, s} = Session.handle(s, "session", %{"receipt" => receipt})
+      :atomics.put(clock, index, 900_000)
+      refute Session.open?(s)
+      assert :ok = Session.close(s)
+    end
+  end
+
+  test "observed wall rollback retires the idle session even above its start time", c do
+    {s, receipt, _, clock, _} = long_session(c)
+    assert {:ok, _, s} = Session.handle(s, "session", %{"receipt" => receipt})
+    advance(clock, 600)
+    assert Session.open?(s)
+    :atomics.put(clock, 2, 599_999)
+    refute Session.open?(s)
+    advance(clock, 601)
+    refute Session.open?(s)
+    assert :ok = Session.close(s)
+  end
+
+  # Advance only this channel's clock. No global time changes or real idle wait.
+  defp long_session(c) do
+    {s, initial} = installed(c)
+    channel = :sys.get_state(s.handle.worker.pid).channel
+    elapsed = :atomics.new(2, [])
+    wall = System.system_time(:millisecond)
+    mono = System.monotonic_time(:millisecond)
+    clock = fn -> {mono + :atomics.get(elapsed, 1), wall + :atomics.get(elapsed, 2)} end
+    :sys.replace_state(channel, &Map.put(&1, :clock, clock))
+    receipt = %{initial | "expires_at_ms" => wall + 900_000}
+    Host.put(:session, receipt)
+    {s, receipt, channel, elapsed, mono}
+  end
+
+  defp advance(clock, second) do
+    :atomics.put(clock, 1, :timer.seconds(second))
+    :atomics.put(clock, 2, :timer.seconds(second))
   end
 
   test "active session stays closed to work, can withdraw and stops on a new committed boot", c do

@@ -83,7 +83,7 @@ defmodule IxwayWorker.Control.Runtime do
         end
     }
 
-    case Controller.start(Map.to_list(options)) do
+    case Controller.start_for_runtime(Map.to_list(options)) do
       {:ok, worker} ->
         {:ok, %{h | worker: worker}}
 
@@ -131,9 +131,28 @@ defmodule IxwayWorker.Control.Runtime do
          remaining = receipt["expires_at_ms"] - start,
          true <- remaining in 1..900_000,
          true <- h.cfg.channel[:current?].(receipt) do
-      :ets.insert(h.table, {:session, receipt, start, mono + remaining})
-      put(h, %{phase: :active})
-      if current?(h, receipt), do: :ok, else: refuse(h)
+      # Let the key owner verify this exact proposed session through its
+      # normal current? callback. No action is current until it returns.
+      deadline = mono + remaining
+
+      :ets.insert(h.table, [
+        {:session, receipt, start, deadline},
+        {:context, %{phase: :accepting}}
+      ])
+
+      case Controller.accept(h.worker, receipt) do
+        {:ok, window, head} ->
+          :ets.insert(h.table, [
+            {:session, receipt, start, min(window.deadline, deadline)},
+            {:window, window.valid?, head},
+            {:context, %{phase: :active}}
+          ])
+
+          if current?(h, receipt), do: :ok, else: refuse(h)
+
+        _ ->
+          refuse(h)
+      end
     else
       _ -> @refused
     end
@@ -143,7 +162,7 @@ defmodule IxwayWorker.Control.Runtime do
 
   def current?(h, receipt) do
     cond do
-      not accepted?(h, receipt) ->
+      not accepted?(h, receipt) or not :ets.member(h.table, :window) ->
         false
 
       Admission.allowed?(h.worker, fn -> live?(h) end) and not Admission.retired?(h.worker) ->
@@ -383,8 +402,24 @@ defmodule IxwayWorker.Control.Runtime do
     [{:session, receipt, start, deadline}] = :ets.lookup(h.table, :session)
 
     h.cfg.channel[:current?].(receipt) === true and
-      (ctx.phase != :bound or Policy.custody?(h.host, h.cfg, receipt, ctx)) and
+      witnessed?(h, ctx, receipt) and
       mono() < deadline and now() >= start and now() < receipt["expires_at_ms"]
+  end
+
+  # These checks also run inside controller and channel callbacks. Use
+  # only the local clock guard and independent host, never call back into
+  # either process or the journal. After bind custody follows live appends.
+  defp witnessed?(_, %{phase: :accepting}, _), do: true
+
+  defp witnessed?(h, ctx, receipt) do
+    [{:window, valid?, head}] = :ets.lookup(h.table, :window)
+
+    current =
+      if ctx.phase == :bound,
+        do: Policy.custody?(h.host, h.cfg, receipt, ctx),
+        else: h.cfg.checkpoint.() === {:ok, head}
+
+    current and valid?.()
   end
 
   defp owned(h) do
