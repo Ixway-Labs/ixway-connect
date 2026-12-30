@@ -22,6 +22,8 @@ final class Exchange: NSObject, URLSessionDataDelegate, @unchecked Sendable {
   private var queued = Data()
   private var expected: Int64 = -1
   private var received: Int64 = 0
+  private var responseTool: ProxyTool?
+  private var stream: StreamObservation?
   private var completed = false
   private var committed = false
   private var ending = false
@@ -63,6 +65,7 @@ final class Exchange: NSObject, URLSessionDataDelegate, @unchecked Sendable {
   private func close() {
     guard !closed else { return }
     closed = true
+    stream = nil
     lookup?.cancel()
     upstream?.invalidateAndCancel()
     upstream = nil
@@ -173,6 +176,14 @@ final class Exchange: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     }
     committed = true
     expected = http.expectedContentLength
+    if let request, request.method == "POST", !request.path.contains("count_tokens"),
+      (200..<300).contains(http.statusCode)
+    {
+      responseTool = request.tool
+      if http.mimeType?.lowercased() == "text/event-stream" {
+        stream = StreamObservation(tool: request.tool)
+      }
+    }
     update(http.statusCode == 401 ? .signedOut : .ready, false)
     socket.send(
       content: header,
@@ -220,6 +231,7 @@ final class Exchange: NSObject, URLSessionDataDelegate, @unchecked Sendable {
       return
     }
     received += Int64(data.count)
+    if stream?.receive(data) == true, expected < 0 || received == expected { observeReply() }
     pending += data.count
     queued.append(data)
     drain()
@@ -260,13 +272,16 @@ final class Exchange: NSObject, URLSessionDataDelegate, @unchecked Sendable {
       if committed { close() } else { reject(.badGateway) }
       return
     }
-    if let request, request.method == "POST", !request.path.contains("count_tokens"),
-      let reply = task.response as? HTTPURLResponse, (200..<300).contains(reply.statusCode)
-    {
-      Task { [issuer, started] in await issuer.completed(request.tool, started: started) }
-    }
+    if stream?.acceptsHTTPEnd ?? true { observeReply() }
     completed = true
     drain()
+  }
+
+  private func observeReply() {
+    guard let tool = responseTool else { return }
+    responseTool = nil
+    stream = nil
+    Task { [issuer, started] in await issuer.completed(tool, started: started) }
   }
 
   private func reject(_ reason: ProxyRequest.Refusal) {

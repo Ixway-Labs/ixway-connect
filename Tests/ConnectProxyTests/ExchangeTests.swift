@@ -16,6 +16,18 @@ private actor StubIssuer: ProxyIssuer {
   var requests = 0
   var revoked = false
   var offline = false
+  var observations: [ProxyTool] = []
+
+  func waitForObservation() async throws {
+    for _ in 0..<50 {
+      if !observations.isEmpty { return }
+      try await Task.sleep(for: .milliseconds(20))
+    }
+  }
+
+  func completed(_ tool: ProxyTool, started: ContinuousClock.Instant) async {
+    observations.append(tool)
+  }
 
   func setOffline(_ value: Bool) { offline = value }
 
@@ -61,7 +73,8 @@ private struct Received: Sendable {
 private final class Origin: @unchecked Sendable {
   enum Action: Sendable {
     case reply(Int, Data)
-    case waitForCancellation, interrupt, redirect
+    case events(Int, Data, holdOpen: Bool)
+    case waitForCancellation, interrupt, shortResponse, redirect
   }
   let listener: NWListener
   let queue = DispatchQueue(label: "test.ixway.upstream")
@@ -131,6 +144,13 @@ private final class Origin: @unchecked Sendable {
     }
   }
 
+  private func waitForDisconnect(_ client: NWConnection) {
+    client.receive(minimumIncompleteLength: 1, maximumLength: 1) {
+      [weak self] _, _, complete, error in
+      if complete || error != nil { self?.disconnected.signal() }
+    }
+  }
+
   private func reply(_ client: NWConnection) {
     let response: Data
     switch action {
@@ -140,12 +160,29 @@ private final class Origin: @unchecked Sendable {
         + "Connection: close\r\nContent-Length: \(body.count)\r\nSet-Cookie: discarded\r\n"
         + "X-Request-Id: example\r\nX-Private: withheld\r\n\r\n"
       response = Data(head.utf8) + body
+    case .events(let code, let body, let holdOpen):
+      let head =
+        "HTTP/1.1 \(code) Synthetic\r\nContent-Type: text/event-stream; charset=utf-8\r\n"
+        + "Connection: close\r\n\r\n"
+      response = Data(head.utf8) + body
+      if holdOpen {
+        client.send(
+          content: response,
+          completion: .contentProcessed { error in
+            if error != nil { client.cancel() }
+          })
+        waitForDisconnect(client)
+        return
+      }
     case .redirect:
       response = Data("HTTP/1.1 307 Redirect\r\nLocation: /other\r\nContent-Length: 0\r\n\r\n".utf8)
     case .interrupt:
       response = Data(
         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 999\r\n\r\ndata: incomplete\n\n"
           .utf8)
+    case .shortResponse:
+      let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 999\r\n\r\n"
+      response = Data((head + codexEnd).utf8)
     case .waitForCancellation:
       if history.count > 1 {
         let reply =
@@ -166,10 +203,7 @@ private final class Origin: @unchecked Sendable {
               if error != nil { client.cancel() }
             })
         })
-      client.receive(minimumIncompleteLength: 1, maximumLength: 1) {
-        [weak self] _, _, complete, error in
-        if complete || error != nil { self?.disconnected.signal() }
-      }
+      waitForDisconnect(client)
       return
     }
     client.send(
@@ -310,18 +344,22 @@ private let codexBody = Data(#"{ "model":"example-coding", "input":[] }"#.utf8)
   h.client.invalidateAndCancel()
   #expect(await h.origin.sawDisconnect())
   #expect(h.origin.requests.count == 2)
+  #expect(await h.issuer.observations.isEmpty)
 }
 
 @Test func interruptionDoesNotReplayOrSynthesizeSuccess() async throws {
-  let h = try Harness(.interrupt)
-  defer { h.stop() }
-  do {
-    let (_, response) = try await h.run(h.request(.codex, "/v1/responses", codexBody))
-    #expect(response.statusCode == 502)
-  } catch {
-    #expect(error is URLError)
+  for action in [Origin.Action.interrupt, .shortResponse] {
+    let h = try Harness(action)
+    defer { h.stop() }
+    do {
+      let (_, response) = try await h.run(h.request(.codex, "/v1/responses", codexBody))
+      #expect(response.statusCode == 502)
+    } catch {
+      #expect(error is URLError)
+    }
+    #expect(h.origin.requests.count == 1)
+    #expect(await h.issuer.observations.isEmpty)
   }
-  #expect(h.origin.requests.count == 1)
 }
 
 @Test func portConflictNeverFallsBackAndRestartReusesTheSamePort() async throws {
@@ -366,6 +404,8 @@ private let codexBody = Data(#"{ "model":"example-coding", "input":[] }"#.utf8)
   #expect(response.count == large.count)
   #expect(response == large)
   #expect(h.origin.requests.count == 1)
+  try await h.issuer.waitForObservation()
+  #expect(await h.issuer.observations == [.codex])
 }
 
 @Test func codexCanOwnItsLoginWhileClaudeUsesOnlyGatewayAccess() async throws {
@@ -394,4 +434,127 @@ private let codexBody = Data(#"{ "model":"example-coding", "input":[] }"#.utf8)
   #expect(gateway.fields["x-ixway-harness"] == "claude-code")
   #expect(!gateway.fields.values.contains(h.identity.token(.claudeCode)))
   #expect(h.origin.requests.count == 2)
+}
+
+private let codexEnd =
+  "event: response.completed\n"
+  + #"data: {"response":{"status":"completed","output":[]},"sequence_number":4,"type":"response.completed"}"#
+  + "\n\n"
+private let claudeEnd = "event: message_stop\r\ndata: {\"type\":\"message_stop\"}\r\n\r\n"
+
+@Test func terminalResponseSurvivesClientCloseBeforeHTTPEnd() async throws {
+  for tool in [ProxyTool.codex, .claudeCode] {
+    let event = Data((tool == .codex ? codexEnd : claudeEnd).utf8)
+    let h = try Harness(.events(200, event, holdOpen: true))
+    defer { h.stop() }
+    let request =
+      tool == .codex
+      ? h.request(tool, "/v1/responses", codexBody)
+      : h.request(tool, "/v1/messages", Data(#"{"model":"example-writing","messages":[]}"#.utf8))
+    let (bytes, response) = try await h.client.bytes(for: request)
+    #expect((response as? HTTPURLResponse)?.statusCode == 200)
+    var body = Data()
+    for try await byte in bytes {
+      body.append(byte)
+      if body.count == event.count { break }
+    }
+    #expect(body == event)
+    h.client.invalidateAndCancel()
+    #expect(await h.origin.sawDisconnect())
+    #expect(h.origin.requests.count == 1)
+    try await h.issuer.waitForObservation()
+    #expect(await h.issuer.observations == [tool])
+  }
+}
+
+@Test func observesOnlyACompleteMatchingEventAcrossAnySplit() {
+  for tool in [ProxyTool.codex, .claudeCode] {
+    let event = Data((tool == .codex ? codexEnd : claudeEnd).utf8)
+    for split in 0..<event.count {
+      var stream = StreamObservation(tool: tool)
+      let early = stream.receive(event.prefix(split))
+      #expect(!early)
+      #expect(!stream.acceptsHTTPEnd)
+      let observed = stream.receive(event.dropFirst(split))
+      let repeated = stream.receive(event)
+      #expect(observed)
+      #expect(!repeated)
+    }
+    var bytes = StreamObservation(tool: tool)
+    for byte in event.dropLast() {
+      let tooSoon = bytes.receive(Data([byte]))
+      #expect(!tooSoon)
+    }
+    let complete = bytes.receive(Data(event.suffix(1)))
+    #expect(complete)
+    var other = StreamObservation(tool: tool == .codex ? .claudeCode : .codex)
+    let wrongDialect = other.receive(event)
+    #expect(!wrongDialect)
+    #expect(!other.acceptsHTTPEnd)
+  }
+}
+
+@Test func ignoresLookalikesErrorsAndTruncatedEvents() {
+  let name = "event: response.completed\ndata: "
+  for invalid in [
+    "data: {\"delta\":\"event: response.completed\"}\n\n",
+    "event: response.output_text.delta\ndata: {\"type\":\"response.completed\"}\n\n",
+    name + "{\"result\":{\"type\":\"response.completed\"}}\n\n",
+    name + "{\"type\":\"response.failed\",\"response\":{\"status\":\"completed\"}}\n\n",
+    name + "{\"type\":\"response.completed\",\"response\":{\"status\":\"failed\"}}\n\n",
+    name
+      + "{\"type\":\"response.failed\",\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n",
+    name + "{\"type\":\"response.completed\"\n\n",
+    "event: error\ndata: {\"type\":\"error\"}\n\n" + codexEnd,
+    "event: response.failed\ndata: {}\n\n" + codexEnd,
+    "event: response.incomplete\ndata: {}\n\n" + codexEnd,
+    String(codexEnd.dropLast()),
+  ] {
+    var stream = StreamObservation(tool: .codex)
+    let observed = stream.receive(Data(invalid.utf8))
+    #expect(!observed)
+    #expect(!stream.acceptsHTTPEnd)
+  }
+}
+
+@Test func oversizedEventsNeedAFrameBoundaryAndCleanHTTPCompletion() async throws {
+  let padding = String(repeating: "x", count: StreamObservation.limit)
+  let large = Data(codexEnd.replacingOccurrences(of: "[]", with: "[\"\(padding)\"]").utf8)
+  var stream = StreamObservation(tool: .codex)
+  let prefix = stream.receive(large.dropLast())
+  #expect(!prefix)
+  #expect(!stream.acceptsHTTPEnd)
+  let end = stream.receive(Data(large.suffix(1)))
+  #expect(!end)
+  #expect(stream.acceptsHTTPEnd)
+  let failed = stream.receive(Data("event: error\ndata: {}\n\n".utf8))
+  #expect(!failed)
+  #expect(!stream.acceptsHTTPEnd)
+  var clipped = StreamObservation(tool: .codex)
+  let malformed = clipped.receive(Data(large.dropLast(5)) + Data("\n\n".utf8))
+  #expect(!malformed)
+  #expect(!clipped.acceptsHTTPEnd)
+  let h = try Harness(.events(200, large, holdOpen: false))
+  defer { h.stop() }
+  let (body, _) = try await h.run(h.request(.codex, "/v1/responses", codexBody))
+  #expect(body == large)
+  try await h.issuer.waitForObservation()
+  #expect(await h.issuer.observations == [.codex])
+}
+
+@Test func observationsRequireToolPostAndSuccessfulStatusAndFireOnce() async throws {
+  let events = Data((claudeEnd + claudeEnd).utf8)
+  let body = Data(#"{"model":"example-writing","messages":[]}"#.utf8)
+  for status in [200, 403] {
+    let h = try Harness(.events(status, events, holdOpen: false))
+    defer { h.stop() }
+    _ = try await h.run(h.request(.claudeCode, "/v1/models"))
+    _ = try await h.run(h.request(.claudeCode, "/v1/messages/count_tokens", body))
+    let (received, response) = try await h.run(h.request(.claudeCode, "/v1/messages", body))
+    #expect(received == events)
+    #expect(response.statusCode == status)
+    #expect(h.origin.requests.count == 3)
+    if status == 200 { try await h.issuer.waitForObservation() }
+    #expect(await h.issuer.observations == (status == 200 ? [.claudeCode] : []))
+  }
 }
