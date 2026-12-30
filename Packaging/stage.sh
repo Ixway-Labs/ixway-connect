@@ -95,7 +95,7 @@ stage_worker() {
   '
   (
     cd worker
-    [[ $(git -C deps/tether rev-parse HEAD) == ce6148566fb55f2ea044ab97eb9e588b6dcf048e ]] || exit 65
+    [[ $(git -C deps/tether rev-parse HEAD) == b63319acc6eb155342e6c4e9cc69d5cfe74744e7 ]] || exit 65
     [[ -z $(git -C deps/tether status --porcelain) ]] || exit 65
     cmp deps/tether/LICENSE ../Packaging/Notices/Tether.LICENSE
     mix compile --warnings-as-errors

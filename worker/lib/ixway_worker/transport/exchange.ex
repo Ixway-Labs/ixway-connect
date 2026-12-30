@@ -26,7 +26,6 @@ defmodule IxwayWorker.Transport.Exchange do
       deadline: deadline,
       active: active,
       phase: :request,
-      buffer: <<>>,
       read: 0,
       written: 0
     }
@@ -98,13 +97,13 @@ defmodule IxwayWorker.Transport.Exchange do
     {:stop, :normal, @failure, state}
   end
 
-  defp advance(:read, %{phase: :request, buffer: <<>>} = state) do
-    case Stream.recv(state.stream, remaining(state)) do
-      {:ok, bytes} when byte_size(bytes) in 1..65_536 ->
+  defp advance(:read, %{phase: :request} = state) do
+    case Stream.recv(state.stream, timeout: remaining(state), max_bytes: @chunk) do
+      {:ok, bytes} when byte_size(bytes) in 1..@chunk ->
         total = state.read + byte_size(bytes)
 
         if total <= state.assignment["max_request_bytes"] and live?(state),
-          do: read(%{state | buffer: bytes, read: total}),
+          do: {:reply, {:ok, bytes}, %{state | read: total}},
           else: abort(state)
 
       :eof when state.read > 0 ->
@@ -114,8 +113,6 @@ defmodule IxwayWorker.Transport.Exchange do
         abort(state)
     end
   end
-
-  defp advance(:read, %{phase: :request} = state), do: read(state)
 
   defp advance({:status, code, [{"content-type", content}]}, %{phase: :status} = state)
        when code in 200..599 and content in ["application/json", "text/event-stream"] do
@@ -144,12 +141,6 @@ defmodule IxwayWorker.Transport.Exchange do
   end
 
   defp advance(_, state), do: abort(state)
-
-  defp read(%{buffer: bytes} = state) do
-    n = min(@chunk, byte_size(bytes))
-    <<chunk::binary-size(^n), rest::binary>> = bytes
-    {:reply, {:ok, chunk}, %{state | buffer: rest}}
-  end
 
   defp send_frame(state, type, payload) do
     case frame(state, type, payload) do

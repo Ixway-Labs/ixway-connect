@@ -6,7 +6,7 @@ apply to the respective dependencies.
 
 | Source | License | Included code and changes |
 | --- | --- | --- |
-| [Tether](https://github.com/loopyard/tether/tree/ce6148566fb55f2ea044ab97eb9e588b6dcf048e) | [MIT](Tether.LICENSE) | Pinned Git revision, compiled as an OTP application |
+| [Tether](https://github.com/loopyard/tether/tree/b63319acc6eb155342e6c4e9cc69d5cfe74744e7) | [MIT](Tether.LICENSE) | Pinned Git revision, compiled as an OTP application |
 | [telemetry 1.4.3](https://hex.pm/packages/telemetry/1.4.3) | [Apache 2.0](Apache-2.0.txt), [notice](telemetry.NOTICE) | Tether dependency |
 | [Elixir 1.20.5](https://github.com/elixir-lang/elixir/tree/v1.20.5) | [Apache 2.0](Apache-2.0.txt) | Elixir runtime, Logger and IEx modules. Debug line metadata removed from the packaged parser. |
 | [Erlang/OTP 29.2.1](https://github.com/erlang/otp/tree/OTP-29.2.1) | [Apache 2.0](Apache-2.0.txt) and notices below | Interpreter and selected OTP applications, compiled without JIT |

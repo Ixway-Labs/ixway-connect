@@ -10,7 +10,7 @@ defmodule IxwayWorker.MixProject do
       elixir: "~> 1.20",
       start_permanent: Mix.env() == :prod,
       deps: [
-        {:tether, github: "loopyard/tether", ref: "ce6148566fb55f2ea044ab97eb9e588b6dcf048e"}
+        {:tether, github: "loopyard/tether", ref: "b63319acc6eb155342e6c4e9cc69d5cfe74744e7"}
       ],
       releases: [
         ixway_worker: [

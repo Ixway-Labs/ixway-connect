@@ -156,6 +156,8 @@ defmodule IxwayWorker.Transport do
         max_frame_bytes: 65_536,
         max_streams: 2,
         stream_window_bytes: 65_536,
+        max_stream_window_bytes: 65_536,
+        max_streams_bytes: 131_072,
         max_calls: 4,
         max_waiting: 4,
         max_call_bytes: 65_536,

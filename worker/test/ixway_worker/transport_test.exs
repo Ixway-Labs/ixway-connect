@@ -178,6 +178,18 @@ defmodule IxwayWorker.TransportTest do
     end
   end
 
+  test "both device lanes refuse to widen the receive window before opening a stream", c do
+    worker = connect(c)
+
+    for role <- ["control", "data"] do
+      assert {:ok, peer, _, _} = GenServer.call(worker, {:link, role})
+      assert {:error, {:invalid, :window}} = Stream.open(peer, "unused", window: 65_537)
+      assert {:ok, []} = Tether.streams(peer)
+    end
+
+    assert Device.ready?(worker)
+  end
+
   test "independent TLS control and data lanes carry a complete checked response", c do
     owner = self()
 
