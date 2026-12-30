@@ -9,9 +9,9 @@ private let origin = "https://releases.example.test"
 private let issuer = "https://gateway.example.test"
 private let credentials: Set<String> = [issuer]
 private let serviceCheck = Probe.access(credential: true, proxyCheck: true)
-private let fullCheck = Probe.worker(credential: true, freshLease: true, boundedCheck: true)
+let fullCheck = Probe.worker(credential: true, freshLease: true, boundedCheck: true)
 
-private final class TemporaryStore: Checkpoints, @unchecked Sendable {
+final class TemporaryStore: Checkpoints, @unchecked Sendable {
   private let lock = NSLock()
   private var values: [Component: Data] = [:]
 
@@ -37,13 +37,14 @@ private func quiet(
     generation: generation, revocation: revocation, revoked: revoked)
 }
 
-private final class Local {
+final class Local {
   let key = Curve25519.Signing.PrivateKey()
   let recovery = Curve25519.Signing.PrivateKey()
   let endpoint = Curve25519.Signing.PrivateKey()
   let trust: ReleaseTrust
   let directory: URL
   let store = TemporaryStore()
+  var worker = SyntheticJournal()
 
   init() throws {
     self.trust = try ReleaseTrust(
@@ -97,16 +98,16 @@ private final class Local {
   func install(_ component: Component = .worker) throws -> Installed {
     let first = try stage(descriptor(component: component))
     let current = try Installed(first.manifest.release)
-    try canary.provision(first, installed: current, approvedDigest: current.digest, drain: quiet())
+    let drain = component == .worker ? try worker.observe().drain : quiet()
+    try canary.provision(first, installed: current, approvedDigest: current.digest, drain: drain)
     #expect(throws: UpdateError.halted) { try self.canary.requireCurrent(current) }
-    try canary.finish(first.manifest, installed: current, drain: quiet()) {
-      let probe: Probe =
-        switch component {
-        case .access: serviceCheck
-        case .device: .device(enrollment: true, approvedWorker: true, admissionClosed: true)
-        case .worker: fullCheck
-        }
-      return (probe, quiet())
+    if component == .worker {
+      try finishWorker(first, current)
+    } else {
+      let device = Probe.device(enrollment: true, approvedWorker: true, admissionClosed: true)
+      try canary.finish(first.manifest, installed: current, drain: drain) {
+        (component == .access ? serviceCheck : device, drain)
+      }
     }
     try canary.requireCurrent(current)
     try first.discard()
@@ -115,7 +116,7 @@ private final class Local {
 }
 
 extension Installed {
-  fileprivate init(_ release: Release) throws {
+  init(_ release: Release) throws {
     try self.init(
       component: release.component, version: release.version, digest: release.sha256,
       sequence: release.sequence, minimum: release.minimum,
@@ -157,6 +158,10 @@ extension Installed {
     #expect(!InstallerPolicy.accepts(invalid, team: team))
   }
   #expect(!InstallerPolicy.accepts(good, team: "ABCD123456"))
+}
+
+@Test func unsignedProcessCannotOpenTheUpdateStore() throws {
+  let t = try Local()
   #expect(throws: UpdateError.trust) { _ = try Canary(trust: t.trust) }
 }
 
@@ -279,9 +284,9 @@ extension Installed {
   let next = try t.stage(t.descriptor("3.0.0", 12, floor: "1.5.0"))
   let candidate = try Installed(next.manifest.release)
   try t.canary.begin(next, current: current, approval: .install(sha256: candidate.digest)) {
-    quiet()
+    try t.worker.observe().drain
   }
-  try t.canary.finish(next.manifest, installed: candidate, drain: quiet()) { (fullCheck, quiet()) }
+  try t.finishWorker(next, candidate)
   let lower = try t.stage(t.descriptor("1.0.0", 13, from: candidate.digest))
   #expect(throws: UpdateError.blocked) {
     _ = try lower.manifest.assess(current: candidate, now: 100)
@@ -309,10 +314,8 @@ extension Installed {
   }
   try t.canary.begin(
     rollback, current: candidate, approval: .rollback(from: candidate.digest, to: previous.digest)
-  ) { quiet() }
-  try t.canary.finish(rollback.manifest, installed: previous, drain: quiet()) {
-    (fullCheck, quiet())
-  }
+  ) { try t.worker.observe().drain }
+  try t.finishWorker(rollback, previous)
   try t.canary.requireCurrent(previous)
   #expect(throws: UpdateError.replay) { _ = try next.manifest.assess(current: previous, now: 100) }
   #expect(throws: UpdateError.stale) { try t.canary.requireCurrent(current) }
@@ -344,44 +347,6 @@ extension Installed {
   try t.canary.requireCurrent(old)
 }
 
-@Test func interruptedOrRevokedCanaryKeepsAccessAndProhibitsRetry() throws {
-  for outcome in [
-    quiet(revoked: true), quiet(revocation: 2), quiet(generation: 2), quiet(unresolved: 1),
-    quiet(journal: "changed"), quiet(),
-  ] {
-    let t = try Local()
-    let old = try t.install()
-    let access = try t.install(.access)
-    let next = try t.stage(t.descriptor("1.2.0", 9))
-    let target = try Installed(next.manifest.release)
-    try t.canary.begin(next, current: old, approval: .install(sha256: target.digest)) { quiet() }
-    #expect(throws: UpdateError.halted) { try t.canary.requireCurrent(old) }
-    #expect(throws: UpdateError.halted) { try t.canary.requireCurrent(target) }
-    try t.canary.requireCurrent(access)
-    var probes = 0
-    #expect(throws: UpdateError.self) {
-      try t.canary.finish(next.manifest, installed: target, drain: quiet()) {
-        probes += 1
-        return (outcome == quiet() ? .failed : fullCheck, outcome)
-      }
-    }
-    #expect(throws: UpdateError.halted) {
-      try t.canary.finish(next.manifest, installed: target, drain: quiet()) {
-        probes += 1
-        return (fullCheck, quiet())
-      }
-    }
-    #expect(probes == 1)
-    #expect(throws: UpdateError.halted) { try t.canary.requireCurrent(target) }
-    let later = try t.stage(t.descriptor("1.3.0", 10))
-    #expect(throws: UpdateError.blocked) {
-      try t.canary.begin(
-        later, current: target, approval: .install(sha256: later.manifest.release.sha256)
-      ) { quiet() }
-    }
-    try t.canary.requireCurrent(access)
-  }
-}
 @Test func releaseOwnerBindsPackageBytesAndChecksAppleTrustIndependently() throws {
   let t = try Local()
   let staged = try t.stage(t.descriptor())
@@ -403,19 +368,55 @@ extension Installed {
     _ = try t.trust.makeInput(metadata: raw, package: staged.file, now: 100, check: { _, _ in })
   }
 }
+
+private func workerInventory() -> [String] {
+  var paths = [
+    "LICENSE", "Notices", "Notices/README.md", "Notices/Apache-2.0.txt", "Notices/PCRE2.LICENCE",
+    "Notices/Ryu.LICENSE", "Notices/Tether.LICENSE", "Notices/Unicode-3.0.txt",
+    "Notices/Zstandard.LICENSE", "Notices/public_key.NOTICE", "Notices/telemetry.NOTICE",
+    "Notices/zlib.LICENSE", "bin", "bin/ixway-worker", "bin/ixway-connect-attachment",
+    "erts-17.1.4", "erts-17.1.4/bin", "erts-17.1.4/bin/beam.smp", "erts-17.1.4/bin/erlexec",
+    "erts-17.1.4/bin/erl_child_setup", "erts-17.1.4/bin/inet_gethost",
+    "releases", "releases/start_erl.data", "releases/1.0.0", "releases/1.0.0/start.boot",
+    "releases/1.0.0/sys.config", "releases/1.0.0/vm.args", "releases/1.0.0/consolidated",
+    "releases/1.0.0/consolidated/Elixir.Inspect.beam", "lib",
+    "lib/asn1-5.5.3/priv", "lib/asn1-5.5.3/priv/lib", "lib/asn1-5.5.3/priv/lib/asn1rt_nif.so",
+    "lib/crypto-5.11/priv", "lib/crypto-5.11/priv/lib", "lib/crypto-5.11/priv/lib/crypto.so",
+    "lib/ixway_worker-1.0.0/ebin/Elixir.IxwayWorker.Application.beam",
+    "lib/ixway_worker-1.0.0/ebin/Elixir.IxwayWorker.Journal.beam",
+    "lib/tether-0.1.0/ebin/Elixir.Tether.beam",
+  ]
+  for library in [
+    "asn1-5.5.3", "compiler-10.0.10", "crypto-5.11", "elixir-1.20.5", "iex-1.20.5",
+    "ixway_worker-1.0.0", "kernel-11.0.6", "logger-1.20.5", "public_key-1.21.10",
+    "sasl-4.4", "ssl-11.8.1", "stdlib-8.1.3", "telemetry-1.4.3", "tether-0.1.0",
+  ] {
+    let name = String(library.prefix(while: { $0 != "-" }))
+    let app = "lib/" + library + "/ebin"
+    paths += ["lib/" + library, app, app + "/" + name + ".app", app + "/" + name + ".beam"]
+  }
+  return [".", "./1.0.0"] + paths.map { "./1.0.0/" + $0 }
+}
+
 @Test func signedMetadataMustIdentifyThePackageAndDestination() throws {
   let t = try Local()
   let r = try t.descriptor()
   let xml = """
     <pkg-info identifier="ai.ixway.connect.worker" version="1.0.0" postinstall-action="none" relocatable="false" install-location="/Library/Application Support/Ixway Connect/Workers"/>
     """
-  let files = """
-    .
-    ./1.0.0
-    ./1.0.0/bin/ixway-worker
-    ./1.0.0/bin/ixway-connect-attachment
-    ./1.0.0/releases/1.0.0/start.boot
-    """
+  let inventory = workerInventory()
+  let files = inventory.joined(separator: "\n")
+  for absent in [
+    "LICENSE", "Notices/Tether.LICENSE", "Notices/telemetry.NOTICE", "Notices/PCRE2.LICENCE",
+    "bin/ixway-connect-attachment", "erts-17.1.4/bin/beam.smp", "releases/1.0.0/vm.args",
+    "lib/crypto-5.11/priv/lib/crypto.so",
+    "lib/ixway_worker-1.0.0/ebin/Elixir.IxwayWorker.Journal.beam",
+  ] {
+    let incomplete = inventory.filter { $0 != "./1.0.0/" + absent }.joined(separator: "\n")
+    #expect(throws: UpdateError.invalidManifest) {
+      try InstallerPolicy.validate(metadata: Data(xml.utf8), bom: incomplete, release: r)
+    }
+  }
   try InstallerPolicy.validate(metadata: Data(xml.utf8), bom: files, release: r)
   for (a, b) in [
     ("Workers", "Helpers"), ("1.0.0", "1.0.1"), ("worker", "access"), ("false", "true"),
@@ -425,7 +426,11 @@ extension Installed {
       try InstallerPolicy.validate(metadata: invalid, bom: files, release: r)
     }
   }
-  for extra in ["./Other", "./1.0.0/../foreign", "./1.0.0//app", "/tmp/foo", "./1.0.0"] {
+  for extra in [
+    "./Other", "./1.0.0/../foreign", "./1.0.0//app", "/tmp/foo", "./1.0.0",
+    "./1.0.0/._foreign", "./1.0.0/erts-99.0", "./1.0.0/bin/epmd", "./1.0.0/lib/foreign-2",
+    "./1.0.0/Notices/ixway-worker", "./1.0.0/releases/COOKIE",
+  ] {
     #expect(throws: UpdateError.invalidManifest) {
       try InstallerPolicy.validate(metadata: Data(xml.utf8), bom: files + "\n" + extra, release: r)
     }
@@ -479,12 +484,16 @@ extension Installed {
     contents + "/_CodeSignature", contents + "/_CodeSignature/CodeResources",
     contents + "/embedded.provisionprofile",
   ]
-  func check(_ names: [String], metadata: String) throws {
+  func check(_ names: [String], metadata: String, requireProfiles: Bool = false) throws {
     try InstallerPolicy.validate(
-      metadata: Data(metadata.utf8), bom: names.joined(separator: "\n"), release: release)
+      metadata: Data(metadata.utf8), bom: names.joined(separator: "\n"), release: release,
+      requireProfiles: requireProfiles)
   }
   try check(files, metadata: xml)
-  try check(files + claims, metadata: xml)
+  try check(files + claims, metadata: xml, requireProfiles: true)
+  #expect(throws: UpdateError.invalidManifest) {
+    try check(files, metadata: xml, requireProfiles: true)
+  }
   for extra in [
     claims[0], contents + "/._unrelated", contents + "/Library/LaunchAgents/agent.plist",
     contents + "/Helpers/ixway-worker", contents + "/MacOS/ixway-connect",
@@ -498,5 +507,112 @@ extension Installed {
     #expect(throws: UpdateError.invalidManifest) {
       try check(files, metadata: xml.replacingOccurrences(of: from, with: to))
     }
+  }
+}
+
+@Test func legacyAndIncompleteCheckpointsCannotAuthorizeAnyUpdate() throws {
+  let t = try Local()
+  let current = try t.install()
+  let bytes = try #require(try t.store.read(.worker))
+  let original = try #require(JSONSerialization.jsonObject(with: bytes) as? [String: Any])
+  let target = try t.stage(t.descriptor("2.0.0", 2))
+  for key in ["format", "attempt", "status", "legacy", "snapshotsOnly"] {
+    var damaged = original
+    if key == "snapshotsOnly" {
+      damaged["format"] = 2
+    } else if key == "legacy" {
+      damaged.removeValue(forKey: "format")
+      damaged.removeValue(forKey: "attempt")
+      damaged["status"] = "halted"
+    } else {
+      damaged.removeValue(forKey: key)
+    }
+    let invalid = try JSONSerialization.data(withJSONObject: damaged, options: [.sortedKeys])
+    try t.store.replace(.worker, expected: bytes, with: invalid)
+    #expect(throws: UpdateError.halted) { try t.canary.requireCurrent(current) }
+    #expect(throws: UpdateError.halted) {
+      try t.canary.begin(
+        target, current: current, approval: .install(sha256: target.manifest.release.sha256)
+      ) { try t.worker.observe().drain }
+    }
+    try t.store.replace(.worker, expected: invalid, with: bytes)
+  }
+}
+
+@Test func personalAccessAndDeviceCannotMoveTheJournal() throws {
+  for component: Component in [.access, .device] {
+    for prior in [false, true] {
+      let t = try Local()
+      let current = try t.install(component)
+      let target = try t.stage(t.descriptor("2.0.0", 2, component: component))
+      let installed = try Installed(target.manifest.release)
+      let changed = quiet(journal: "changed")
+      let device = Probe.device(enrollment: true, approvedWorker: true, admissionClosed: true)
+      try t.canary.begin(target, current: current, approval: .install(sha256: installed.digest)) {
+        quiet()
+      }
+      var probes = 0
+      #expect(throws: UpdateError.incompatibleCustody) {
+        try t.canary.finish(
+          target.manifest, installed: installed, drain: prior ? changed : quiet()
+        ) {
+          probes += 1
+          return (component == .access ? serviceCheck : device, changed)
+        }
+      }
+      #expect(probes == (prior ? 0 : 1))
+      #expect(throws: UpdateError.halted) { try t.canary.requireCurrent(installed) }
+      #expect(throws: UpdateError.halted) {
+        try t.canary.finish(target.manifest, installed: installed, drain: quiet()) {
+          (component == .access ? serviceCheck : device, quiet())
+        }
+      }
+    }
+  }
+}
+
+@Test func accessPackageRequiresOnlyTheAppAndItsCompleteService() throws {
+  let release = try Local().descriptor(component: .access)
+  let app = "./Ixway Connect.app"
+  let contents = app + "/Contents"
+  let service = contents + "/Helpers/Ixway Connect Service.app"
+  let helper = service + "/Contents"
+  let xml = """
+    <pkg-info identifier="ai.ixway.connect.access" version="1.0.0" postinstall-action="none" relocatable="false" install-location="/Applications">
+    <bundle id="ai.ixway.connect" path="\(app)" CFBundleVersion="1.0.0" CFBundleShortVersionString="1.0.0"/>
+    <bundle id="ai.ixway.connect.service" path="\(service)" CFBundleVersion="1.0.0" CFBundleShortVersionString="1.0.0"/>
+    </pkg-info>
+    """
+  let files = [
+    ".", app, contents, contents + "/Info.plist", contents + "/Helpers", contents + "/MacOS",
+    contents + "/MacOS/ixway-connect", contents + "/Resources", contents + "/Resources/VERSION",
+    contents + "/Resources/LICENSE", contents + "/Library", contents + "/Library/LaunchAgents",
+    contents + "/Library/LaunchAgents/ai.ixway.connect.service.plist", service, helper,
+    helper + "/Info.plist", helper + "/MacOS", helper + "/MacOS/ixway-connect-service",
+  ]
+  func signatures(_ path: String) -> [String] {
+    [
+      path + "/_CodeSignature", path + "/_CodeSignature/CodeResources",
+      path + "/embedded.provisionprofile",
+    ]
+  }
+  func check(_ items: [String], requireProfiles: Bool = false) throws {
+    try InstallerPolicy.validate(
+      metadata: Data(xml.utf8), bom: items.joined(separator: "\n"), release: release,
+      requireProfiles: requireProfiles)
+  }
+  try check(files)
+  try check(files + signatures(contents) + signatures(helper), requireProfiles: true)
+  #expect(throws: UpdateError.invalidManifest) { try check(files, requireProfiles: true) }
+  for extras in [
+    signatures(contents), signatures(helper), [contents + "/Helpers/ixway-worker"],
+    [helper + "/MacOS/ixway-connect-device"], [contents + "/._unknown"],
+  ] {
+    #expect(throws: UpdateError.invalidManifest) { try check(files + extras) }
+  }
+  for missing in [
+    contents + "/Resources/LICENSE", contents + "/Resources/VERSION", helper + "/Info.plist",
+  ] {
+    #expect(throws: UpdateError.invalidManifest) { try check(files.filter { $0 != missing }) }
   }
 }

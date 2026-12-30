@@ -43,8 +43,15 @@ Packaging/distribution.sh rehearse worker "$OUT/worker.pkg" "$OTP_ROOT"
 
 The builder audits linked binaries, builds a script-free package, expands
 it and compares every payload file. Inspect the installation location,
-permissions and bill of materials separately. Delete rehearsal outputs only
-from their private staging directory after inspection.
+permissions and bill of materials separately. Both apps must include the
+version and license. Access includes exactly its own service and LaunchAgent.
+Signed app packages need the provisioning profile and signature resources
+for every bundle. The worker inventory must include its versioned boot files,
+one interpreter, the packaged applications and native libraries, the license
+and every [dependency notice](Notices/README.md). Reconcile these checks with
+the staging script whenever the payload changes. File names alone cannot
+verify contents, signatures or the approved payload digest. Delete rehearsal
+outputs only from their private staging directory after inspection.
 
 Rehearsal uses Python 3 for the optional worker pipe tests. Verify
 `Packaging/test-device.sh DEVICE ACCESS` and
@@ -149,22 +156,25 @@ post-update probe. A Keychain or owner failure keeps the component disabled.
    Close admissions and verify zero executing and unresolved attempts.
    Preserve the custody journal, consent, credentials, revocation records
    and generation fences. Never discard unresolved attempts for an upgrade.
-
 3. Persist a pending checkpoint before system handoff. Revalidate the staged
    file and signature. Install only the approved immutable package with the
    system installer. Keep admission closed across restarts. Confirm the new
    local receipt against the installed code independently. Claim the single
-   reconnect probe before executing it. Check current credentials and proxy
-   reachability for access. For the device app require an approved enrollment,
-   verification of the pinned worker and confirmation that admission is
-   still closed. A worker also needs a new lease and one separately
-   approved bounded test. Recheck custody and revocation. Reopening still
-   requires current policy and consent.
+   reconnect probe before executing it. Use `Canary.finish` for access or
+   device only. Both require an unchanged journal digest before and after
+   reconnect. Check credentials and proxy reachability for access. For the
+   device app verify enrollment, the pinned worker and closed admission.
+   Use the worker procedure below for sharing. Reopening always requires
+   current policy and consent.
 4. Halt on any failure or ambiguity. Never repeat an unacknowledged check.
    Reconcile the original attempt with the physical owner. Preserve all
-   evidence, leaving the affected component disabled. A functioning access
-   installation can continue separately while worker sharing stays off.
-5. Roll back only from the verified installed digest to an independently
+   evidence, leaving the affected component disabled. Pending, interrupted
+   and failed probes cannot authorize another update or a downgrade. Older
+   checkpoints, including version 2 decisions based on two snapshots,
+   require independent recovery. Never reset them or treat an earlier
+   success as current.
+   A functioning access installation can continue while sharing stays off.
+5. Roll back only from a passed canary and verified digest to an independently
    approved, signed earlier release with a **higher** sequence and compatible
    journal, wire and protocol, at or above the retained minimum. Require
    explicit local approval of both digests and repeat all canary checks.
@@ -176,3 +186,41 @@ post-update probe. A Keychain or owner failure keeps the component disabled.
    ownership journals. Unregister the user agent and restore tools through
    the app before removing access. Verify startup and network behavior again
    on each supported OS before extending a rollout.
+
+### Worker canary evidence
+
+Keep sharing closed. Before calling `Canary.finishWorker`, authorize one
+bounded check and prepare its `WorkerAttempt` locally. Bind the attempt ID,
+the canonical assignment digest from `Transport.Wire.digest/1`, the turn and
+authority fingerprints from the journal, and the expected delivery path.
+The native bridge records `partialThenComplete` when it emits the first
+response bytes. Use `complete` only for a direct check with no partial event.
+Never construct approval from the result.
+
+The signed service must obtain both quiet `WorkerWitness` observations and
+every `WorkerPublication` from an independent local custodian. Keep sharing
+disabled until that custodian and the installed receipt verifier are trusted.
+The reconnect callback cannot supply its own proof. A final completed row can
+hide a cancellation request made after the last response bytes.
+
+1. Claim the single attempt in the protected version 3 checkpoint. Before
+   reconnect, the custodian must hold exclusive access, verify the initial
+   quiet head against the handoff and start observing all journal commits.
+   Reconnect with current credentials, a fresh lease and permission for
+   only the approved attempt.
+2. At each synchronous journal publication, capture the complete
+   `attempts.v1` frame before another commit. Pair it with the sequence
+   and SHA-256 received independently through the worker's checkpoint
+   publisher. Keep at most seven frames in memory, each under 4 MiB. Do
+   not persist this trace. Treat overflow or an observation gap as failure.
+3. Supply these pairs in order through `nextPublication`. Return `nil` only
+   at a confirmed end of the interval. Throw on any uncertainty. Expect one
+   activation if the fence changes, then admission, handoff, acceptance,
+   the approved delivery events and completion. Every step must preserve
+   the nonce and all prior receipts. Any unrelated movement, cancellation
+   or retention sweep halts the canary.
+4. With admission still closed, confirm a fresh quiet head matching the
+   last publication. Preserve revocation state and reject regressing
+   generations. Keep exclusive custody through the protected decision.
+   A failed write or lost acknowledgement requires independent recovery.
+   A stored pass alone cannot establish current consent or safe admission.
