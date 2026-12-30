@@ -122,7 +122,27 @@ receipts and leave the worker disabled if any digest differs.
 
 ## Prepare independent signatures
 
-Build the separate owner tool with `swift build -c release --product ixway-connect-release`.
+From the repository root, use a fresh Bash session on the controlled
+build host. Keep temporary files outside the checkout. The same helper
+used for staging selects the public Swift manifest interface when the
+Command Line Tools have a stale private copy. Use it for both commands.
+
+```bash
+set -euo pipefail
+umask 077
+scratch=$(mktemp -d "${TMPDIR:-/tmp}/ixway-release.XXXXXXXX")
+source Packaging/swift-env.sh
+swift_environment "$scratch"
+build=(swift build -j 1 -c release --scratch-path "$scratch/build")
+"${build[@]}" --product ixway-connect-release
+bin=$("${build[@]}" --show-bin-path)
+tool="$bin/ixway-connect-release"
+test -x "$tool"
+```
+
+This builds only the owner tool. Keep this session and its private
+`$scratch` directory until verification finishes.
+
 Use an approved immutable trust document, distributed independently of the
 package server and the serving gateway. Its exact JSON fields are `origin`
 (an HTTPS release origin on 443), `team`, `signingKey`, `rollbackKey`,
@@ -142,11 +162,14 @@ Supply the following JSON fields in the metadata file.
 | `connectCommit`, `gatewayCommit` | Lowercase exact commits from the paired qualification |
 | `protocolMin`, `protocolMax`, `tetherWire`, `journal` | Inclusive negotiated range, wire 0 for access and device, 6 for worker, journal format 1 |
 
-```sh
-tool="$(swift build -c release --show-bin-path)/ixway-connect-release"
-"$tool" prepare trust.json metadata.json Installer.pkg "$NEW"
-# Separate release and recovery owners sign the required message files.
-"$tool" verify trust.json "$NEW/release.json" Installer.pkg "$NEW"
+For an approved release, set three absolute paths in private storage
+outside Git and the temporary build directory. Set `TRUST` to the
+independent trust file, `INPUT` to the directory with `metadata.json` and
+the final stapled `Installer.pkg`, and `NEW` to a separate output directory
+that does not yet exist.
+
+```bash
+"$tool" prepare "${TRUST:?}" "${INPUT:?}/metadata.json" "$INPUT/Installer.pkg" "${NEW:?}"
 ```
 
 The tool checks the package using macOS and computes its byte count and
@@ -154,8 +177,15 @@ SHA-256. Review the exact sorted `release.json` before signing. Sign the exact
 binary `release.message` using the approved release system. A downgrade
 also requires the recovery custodian to sign `rollback.message`, which has
 a distinct domain and binds the same manifest. Place the raw 64-byte
-signatures in `release.sig` and, when required, `rollback.sig`. Verify using
+signatures in `$NEW/release.sig` and, when required, `$NEW/rollback.sig`.
+Once the independent owners return the signatures, verify the manifest
+and package with the tool, which uses
 [CryptoKit](https://developer.apple.com/documentation/cryptokit/curve25519/signing/publickey/isvalidsignature%28_%3Afor%3A%29).
+
+```bash
+"$tool" verify "$TRUST" "$NEW/release.json" "$INPUT/Installer.pkg" "$NEW"
+```
+
 Keep release verification, publication and deployment separately authorized.
 The installer path is exactly `/connect/<component>/<sha256>.pkg` on the
 approved release origin. Redirects, partial responses, changed hashes and
