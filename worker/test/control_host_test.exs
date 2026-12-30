@@ -763,13 +763,30 @@ defmodule IxwayWorker.Control.HostTest do
       end
     end
 
-    def handle_call({"availability", {tag, _}, report}, %{assigns: {observer, _, tag}}) do
-      if Local.get(:reports) == :observe do
-        send(observer, {:publication, report})
-        "recorded"
-      else
-        send(observer, :unexpected_publication)
-        "refused"
+    def handle_call({"availability", {tag, _} = pair, report}, %{
+          assigns: {observer, "control", tag}
+        }) do
+      case Local.get(:reports) do
+        :observe ->
+          send(observer, {:publication, report})
+          "recorded"
+
+        :record ->
+          send(observer, {:wire_report, pair, report})
+          "recorded"
+
+        :block ->
+          send(observer, {:blocked_report, self(), pair, report})
+
+          receive do
+            {:reply, reply} -> reply
+          after
+            1800 -> "refused"
+          end
+
+        _ ->
+          send(observer, :unexpected_publication)
+          "refused"
       end
     end
 
@@ -802,6 +819,8 @@ defmodule IxwayWorker.Control.HostTest do
            handler: Endpoint
          ]}
       )
+
+    Local.put(:listener, listener)
 
     site =
       Keyword.merge(c.profile.channel,
@@ -864,11 +883,7 @@ defmodule IxwayWorker.Control.HostTest do
           result = Runtime.operation(h, "bind", %{})
           send(observer, {:bound, result})
 
-          receive do
-            :finish -> :ok
-          after
-            4000 -> :ok
-          end
+          commands(h, observer)
         after
           Runtime.stop(h)
         end
@@ -881,6 +896,286 @@ defmodule IxwayWorker.Control.HostTest do
     assert Enum.sort([first, second]) == ~w(control data)
     refute_receive {:bound, _}, 60
     {task, worker, pending}
+  end
+
+  defp commands(h, observer) do
+    receive do
+      :finish ->
+        :ok
+
+      {:command, op} ->
+        send(observer, {:local_reply, op, Runtime.operation(h, op, %{})})
+        commands(h, observer)
+    after
+      4000 -> :ok
+    end
+  end
+
+  defp command(task, op) do
+    send(task.pid, {:command, op})
+    assert_receive {:local_reply, ^op, {:ok, %{}}}, 1000
+  end
+
+  defp bound(c) do
+    {task, worker, pending} = dial(c)
+    send(pending, :confirm)
+    assert_receive {:bound, {:ok, %{}}}, 2000
+    Local.put(:reports, :record)
+    Local.put(:mode, :together)
+    {task, worker}
+  end
+
+  defp activate(task, c, mode, seq) do
+    wall = now()
+    sample = %{report(c.id, wall) | "sequence" => seq}
+    Local.put(:capacity, %{Local.get(:capacity) | observed_at_ms: wall, observed_mono_ms: mono()})
+    Local.change(:activation, %{mode: mode, report: sample})
+    command(task, if(mode == :manual, do: "resume", else: "sample"))
+    assert_receive {:wire_report, pair, ^sample}
+    pair
+  end
+
+  defp closed(worker, reason) do
+    assert {:ok, %{available?: false, fresh?: false, reason: ^reason}} = Controller.status(worker)
+    refute_received :unexpected_publication
+  end
+
+  defp check_denial(report, id, reason, sequence, since) do
+    assert :ok = Wire.validate(:availability, report)
+
+    assert %{
+             "identity" => ^id,
+             "available" => false,
+             "reason" => ^reason,
+             "owner_resume" => false,
+             "operator_resume" => false,
+             "sequence" => ^sequence,
+             "observed_at_ms" => observed,
+             "valid_for_ms" => lifetime
+           } = report
+
+    assert observed >= since and observed <= now()
+    assert lifetime in 1..5000
+  end
+
+  @tag :withdrawal
+  test "binding stays silent through pause and drain until the first positive offer", c do
+    {task, worker} = bound(c)
+    command(task, "pause")
+    command(task, "drain")
+    closed(worker, :draining)
+    assert {:ok, %{next_step: :manual_resume}} = Controller.status(worker)
+    refute_received {:wire_report, _, _}
+    pair = activate(task, c, :manual, 1)
+    assert {:ok, %{available?: true}} = Controller.status(worker)
+    since = now()
+    command(task, "pause")
+    assert_receive {:wire_report, ^pair, denial}, 1000
+    check_denial(denial, c.id, "paused", 2, since)
+    closed(worker, :paused)
+    assert {:ok, %{next_step: :reenroll}} = Controller.status(worker)
+    send(task.pid, :finish)
+    Task.await(task)
+  end
+
+  @tag :withdrawal
+  test "repeated pause closes synchronously even while the controller cannot publish", c do
+    {task, worker} = bound(c)
+    pair = activate(task, c, :manual, 1)
+    gate = :sys.get_state(worker.pid).gate
+    :sys.suspend(worker.pid)
+    since = now()
+
+    try do
+      command(task, "pause")
+      command(task, "pause")
+      assert %{fresh?: false, reason: :paused} = IxwayWorker.Recovery.status(gate)
+      refute_received {:wire_report, _, _}
+    after
+      :sys.resume(worker.pid)
+    end
+
+    assert_receive {:wire_report, ^pair, denial}, 1000
+    check_denial(denial, c.id, "paused", 2, since)
+    closed(worker, :paused)
+    command(task, "pause")
+
+    assert {:error, :withdrawn} =
+             Controller.report(worker, %{report(c.id, now()) | "sequence" => 3}, :manual)
+
+    refute_receive {:wire_report, _, _}, 100
+    send(task.pid, :finish)
+    Task.await(task)
+  end
+
+  @tag :withdrawal
+  test "drain preserves active custody through a delayed and refused negative acknowledgement",
+       c do
+    {task, worker} = bound(c)
+    pair = activate(task, c, :manual, 1)
+    assert ^pair = activate(task, c, :sample, 17)
+    journal = :sys.get_state(worker.pid).journal
+    Local.put(:authorized_request, c.task)
+    {owner, _} = JournalFixture.execute(journal, c.task)
+    assert_receive {:running, ^owner, _}
+    Local.put(:reports, :block)
+    since = now()
+    command(task, "drain")
+    assert_receive {:blocked_report, peer, ^pair, denial}, 1000
+    check_denial(denial, c.id, "draining", 18, since)
+    assert Journal.holds(journal) == [JournalFixture.query(c.task)]
+    refute_received {:cancel, ^owner, _}
+    send(peer, {:reply, "refused"})
+    command(task, "drain")
+
+    assert {:ok, %{available?: false, fresh?: false, held?: true, next_step: :reconcile_attempt}} =
+             Controller.status(worker)
+
+    refute_receive {:blocked_report, _, _, _}, 100
+    refute_received {:cancel, ^owner, _}
+    assert Journal.holds(journal) == [JournalFixture.query(c.task)]
+    JournalFixture.finish(owner, :completed)
+    send(task.pid, :finish)
+    Task.await(task)
+  end
+
+  @tag :withdrawal
+  test "a positive acknowledgement arriving after drain can only publish a denial", c do
+    {task, worker} = bound(c)
+    Local.put(:reports, :block)
+    pending = Task.async(fn -> Controller.report(worker, report(c.id, now()), :manual) end)
+    assert_receive {:blocked_report, peer, pair, %{"available" => true}}, 1000
+    since = now()
+    command(task, "drain")
+    Local.put(:reports, :record)
+    send(peer, {:reply, "recorded"})
+    assert {:error, :withdrawn} = Task.await(pending)
+    assert_receive {:wire_report, ^pair, denial}, 1000
+    check_denial(denial, c.id, "draining", 2, since)
+    closed(worker, :draining)
+    send(task.pid, :finish)
+    Task.await(task)
+  end
+
+  @tag :withdrawal
+  test "a refused first offer never becomes a withdrawal report", c do
+    {task, worker} = bound(c)
+    Local.put(:reports, :block)
+    pending = Task.async(fn -> Controller.report(worker, report(c.id, now()), :manual) end)
+    assert_receive {:blocked_report, peer, _, %{"available" => true}}, 1000
+    command(task, "pause")
+    Local.put(:reports, :record)
+    send(peer, {:reply, "refused"})
+    assert {:error, :withdrawn} = Task.await(pending)
+    closed(worker, :paused)
+    refute_received {:wire_report, _, _}
+    send(task.pid, :finish)
+    Task.await(task)
+  end
+
+  @tag :withdrawal
+  test "the installed withdrawal is owner-only and the low-level withdrawal stays local", c do
+    {task, worker} = bound(c)
+    activate(task, c, :manual, 1)
+    assert {:error, :not_authorized} = Controller.withdraw_offer(worker, :paused)
+    assert {:ok, %{available?: true}} = Controller.status(worker)
+    assert :ok = Controller.withdraw(worker, :paused)
+    closed(worker, :paused)
+    assert {:ok, %{next_step: :manual_resume}} = Controller.status(worker)
+    refute_received {:wire_report, _, _}
+    send(task.pid, :finish)
+    Task.await(task)
+  end
+
+  @tag :withdrawal
+  test "a queued withdrawal cannot use a replacement data link", c do
+    {task, worker} = bound(c)
+    pair = activate(task, c, :manual, 1)
+    channel = :sys.get_state(worker.pid).channel
+    :sys.suspend(worker.pid)
+
+    try do
+      command(task, "pause")
+      Tether.kick(Tether.whereis(Local.get(:listener), "data"))
+      assert_receive {:register, "data", peer}, 2500
+      send(peer, :confirm)
+
+      JournalFixture.wait(fn ->
+        match?({:ok, %{pair: new_pair}} when new_pair != pair, IxwayWorker.Channel.link(channel))
+      end)
+    after
+      :sys.resume(worker.pid)
+    end
+
+    closed(worker, :paused)
+
+    assert {:error, :withdrawn} =
+             Controller.report(worker, %{report(c.id, now()) | "sequence" => 3}, :manual)
+
+    refute_received {:wire_report, _, _}
+    send(task.pid, :finish)
+    Task.await(task)
+  end
+
+  for loss <- [:revocation, :expiry] do
+    @tag :withdrawal
+    test "queued denial stops at independent #{loss}", c do
+      {task, worker} = bound(c)
+      activate(task, c, :manual, 1)
+      :sys.suspend(worker.pid)
+
+      try do
+        command(task, "drain")
+
+        case unquote(loss) do
+          :revocation -> Local.change(:owner, %{consent: false})
+          :expiry -> Local.put(:session, %{Local.get(:session) | observed_mono_ms: mono() - 5000})
+        end
+      after
+        :sys.resume(worker.pid)
+      end
+
+      assert {:ok, %{available?: false}} = Controller.status(worker)
+      assert {:ok, []} = Controller.holds(worker)
+      refute_received {:wire_report, _, _}
+      send(task.pid, :finish)
+      Task.await(task)
+    end
+  end
+
+  @tag :withdrawal
+  test "exhausting the safe sequence range closes locally without wrapping", c do
+    {task, worker} = bound(c)
+    activate(task, c, :manual, 9_007_199_254_740_991)
+    command(task, "pause")
+    closed(worker, :paused)
+    refute_received {:wire_report, _, _}
+    send(task.pid, :finish)
+    Task.await(task)
+  end
+
+  @tag :withdrawal
+  @tag :drain_status
+  test "status between closing the installed latch and the local drain cannot cancel work", c do
+    {task, worker} = bound(c)
+    activate(task, c, :manual, 1)
+    %{journal: journal, gate: gate} = :sys.get_state(worker.pid)
+    Local.put(:authorized_request, c.task)
+    {owner, _} = JournalFixture.execute(journal, c.task)
+    assert_receive {:running, ^owner, _}
+
+    # Stop at the exact compare/exchange in Publication.withdraw_offer/2
+    # before Admission.withdraw/2 advances the revision and closes Recovery.
+    assert :ok = :atomics.compare_exchange(worker.latch, 3, 1, 2)
+    assert {:ok, %{fresh?: false, available?: false, held?: true}} = Controller.status(worker)
+    assert %{reason: :idle, sequence: 1} = IxwayWorker.Recovery.status(gate)
+    assert :ok = Controller.withdraw(worker, :draining)
+    assert %{reason: :draining, fresh?: false} = IxwayWorker.Recovery.status(gate)
+    assert Journal.holds(journal) == [JournalFixture.query(c.task)]
+    refute_receive {:cancel, ^owner, _}, 100
+    JournalFixture.finish(owner, :completed)
+    send(task.pid, :finish)
+    Task.await(task)
   end
 
   test "bind waits for both authenticated roles and grants no availability", c do

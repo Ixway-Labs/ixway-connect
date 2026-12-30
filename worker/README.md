@@ -23,6 +23,23 @@ needs fresh proof. Retirement never resolves an execution hold.
 Run `Packaging/test-stage.sh ACCESS WORKER` with Python 3 to check this
 contract on unsigned development components.
 
+### Pause or drain an installed offer
+
+A successful Pause or Drain reply confirms local withdrawal only.
+The worker closes admission immediately and lets bounded work drain.
+The initial binding pause is silent. After an acknowledged positive offer,
+the worker attempts one negative availability report on the same authenticated
+control and data connections. It uses the local withdrawal time, a higher
+sequence and both resume choices set to false. Repeated commands cannot
+retry the report or reopen the offer.
+
+A delayed acknowledgement, expired permission or changed connection can
+leave the gateway showing stale availability until its lease closes.
+An assignment during that gap can still leave an unresolved hold. Preserve
+both journals and reconcile that attempt independently. A later offer needs
+a new session and fresh authorization. The lower-level `Controller.withdraw/2`
+remains local and sends no report.
+
 ## Supplying independent authority in an approved build
 
 `IxwayWorker.Control.Runtime.Release.source/0` returns `nil` in this source tree.

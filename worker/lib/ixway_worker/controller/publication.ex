@@ -4,7 +4,81 @@ defmodule IxwayWorker.Controller.Publication do
   alias IxwayWorker.{Channel, Journal, Recovery, Transport.Wire}
   alias IxwayWorker.Controller.Admission
 
+  # Only installed control uses this one-way latch. It survives pair replacement.
+  # Binding and its initial pause cannot consume the first offer.
+  @offer 3
+  @initial 0
+  @publishing 1
+  @withdrawn 2
+  @withdrawal_ms 5000
+
+  def withdraw_offer(worker, reason) when reason in [:paused, :draining] do
+    wall = now()
+    start = mono()
+    closing = close_offer(worker)
+
+    with :ok <- Admission.withdraw(worker, reason) do
+      # Also catch a first publication that crossed the initial check.
+      if closing or close_offer(worker) do
+        send(worker.pid, {:withdraw_offer, reason, wall, start})
+      end
+
+      :ok
+    end
+  end
+
+  defp close_offer(worker),
+    do: :atomics.compare_exchange(worker.latch, @offer, @publishing, @withdrawn) == :ok
+
+  defp withdrawn?(worker), do: :atomics.get(worker.latch, @offer) == @withdrawn
+
+  # The controller serializes this after any in-flight positive. Only an
+  # acknowledged offer on this exact pair permits a denial. Use the local
+  # withdrawal time even when the mailbox was delayed. Never re-sample the
+  # gate here, as an expired sample could turn a drain into cancellation.
+  def notify_withdrawal(state, reason, wall, start) do
+    with true <- withdrawn?(state.worker),
+         [{:offered, link, acknowledged}] <- :ets.take(state.worker.table, :offered),
+         {:ok, ^link} <- Channel.link(state.channel),
+         true <- Admission.allowed?(state.worker, state.cfg.consent?),
+         %{fresh?: false, reason: local, sequence: seq}
+         when local in [:paused, :draining] and seq >= acknowledged <- Recovery.status(state.gate),
+         report = denial(state.identity, reason, wall, seq + 1),
+         :ok <- Wire.validate(:availability, report),
+         true <- (now() - wall) in 0..(@withdrawal_ms - 1),
+         true <- (mono() - start) in 0..(@withdrawal_ms - 1) do
+      Channel.report(link, report)
+    else
+      _ -> {:error, :withdrawn}
+    end
+  catch
+    _, _ -> {:error, :withdrawn}
+  end
+
+  defp denial(identity, reason, wall, sequence) do
+    %{
+      "schema_version" => 2,
+      "identity" => identity,
+      "sequence" => sequence,
+      "available" => false,
+      "reason" => Atom.to_string(reason),
+      "observed_at_ms" => wall,
+      "valid_for_ms" => @withdrawal_ms,
+      "owner_resume" => false,
+      "operator_resume" => false
+    }
+  end
+
+  defp now, do: System.system_time(:millisecond)
+  defp mono, do: System.monotonic_time(:millisecond)
+
   def report(state, report, mode, revision) do
+    if withdrawn?(state.worker),
+      do: {:error, :withdrawn},
+      else: checked_report(state, report, mode, revision)
+  end
+
+  defp checked_report(state, report, mode, revision) do
     with :ok <- Wire.validate(:availability, report),
          true <- report["identity"] === state.identity,
          true <- Admission.valid?(state.worker, revision) do
@@ -45,7 +119,7 @@ defmodule IxwayWorker.Controller.Publication do
          true <- Admission.valid?(state.worker, rev),
          :ok <- open(state, link, report, mode, rev) do
       with true <- Admission.valid?(state.worker, rev),
-           :ok <- Channel.report(link, report),
+           :ok <- send_offer(state, link, report, rev),
            {:ok, ^link} <- Channel.link(state.channel),
            %{fresh?: true} <- Recovery.status(state.gate),
            true <- Admission.valid?(state.worker, rev) do
@@ -58,6 +132,21 @@ defmodule IxwayWorker.Controller.Publication do
       false -> unavailable(state, rev)
       {:error, :unavailable} -> unavailable(state, rev)
       error -> error
+    end
+  end
+
+  defp send_offer(%{accepted: :direct}, link, report, _), do: Channel.report(link, report)
+
+  defp send_offer(state, link, report, rev) do
+    worker = state.worker
+    :atomics.compare_exchange(worker.latch, @offer, @initial, @publishing)
+
+    with true <- not withdrawn?(worker) and Admission.valid?(worker, rev),
+         :ok <- Channel.report(link, report) do
+      # A positive can be recorded while a local withdrawal is in flight.
+      # Retain its exact link for denial even if admission is already closed.
+      :ets.insert(worker.table, {:offered, link, report["sequence"]})
+      :ok
     end
   end
 
@@ -90,9 +179,13 @@ defmodule IxwayWorker.Controller.Publication do
   end
 
   defp unavailable(state) do
-    :ets.delete(state.worker.table, :pair)
-    Admission.withdraw(state.worker, :missing_signal)
-    {:error, :unavailable}
+    if withdrawn?(state.worker) do
+      {:error, :withdrawn}
+    else
+      :ets.delete(state.worker.table, :pair)
+      Admission.withdraw(state.worker, :missing_signal)
+      {:error, :unavailable}
+    end
   end
 
   # A pause or drain can invalidate the report during a loopback probe.
@@ -109,8 +202,14 @@ defmodule IxwayWorker.Controller.Publication do
     connected = match?({:ok, _}, link)
     holds = Journal.holds(state.journal)
     held = holds != []
-    fresh = resident and current[:fresh?] == true and published?(state.worker, link)
-    if current[:fresh?] == true and not fresh, do: invalidate_pair(state)
+    withdrawn = withdrawn?(state.worker)
+
+    fresh =
+      not withdrawn and resident and current[:fresh?] == true and published?(state.worker, link)
+
+    # A local withdrawal suppresses status before the recovery gate closes.
+    # Do not treat that intentional transition as lost signal and cancel a drain.
+    if not withdrawn and current[:fresh?] == true and not fresh, do: invalidate_pair(state)
 
     {reason, step} =
       cond do
@@ -118,6 +217,7 @@ defmodule IxwayWorker.Controller.Publication do
         is_tuple(holds) -> {:blocked, :check_journal}
         held -> {:held, :reconcile_attempt}
         is_nil(state.gate) -> {:paused, :configure}
+        withdrawn -> {current.reason, :reenroll}
         not connected -> {:offline, :check_connection}
         state.status_only -> {:paused, :reenroll}
         fresh -> {:idle, :ready}

@@ -310,7 +310,7 @@ defmodule IxwayWorker.Control.Runtime do
 
   defp dispatch(op, body, h, _, ctx) when op in ["pause", "drain"] and map_size(body) == 0 do
     reason = if op == "pause", do: :paused, else: :draining
-    with :ok <- Controller.withdraw(h.worker, reason), do: {:ok, %{}, ctx}
+    with :ok <- Controller.withdraw_offer(h.worker, reason), do: {:ok, %{}, ctx}
   end
 
   defp dispatch(_, _, _, _, _), do: @refused

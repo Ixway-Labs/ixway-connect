@@ -140,6 +140,20 @@ defmodule IxwayWorker.Controller do
   @spec withdraw(t(), atom()) :: :ok | error()
   defdelegate withdraw(worker, reason), to: Admission
 
+  # The installed session owner may also request one best-effort denial.
+  # Success acknowledges only the local fence, never remote delivery.
+  @doc false
+  @spec withdraw_offer(t(), :paused | :draining) :: :ok | error()
+  def withdraw_offer(worker, reason) when reason in [:paused, :draining] do
+    if :ets.lookup(worker.table, :runtime_owner) == [{:runtime_owner, self()}],
+      do: Publication.withdraw_offer(worker, reason),
+      else: {:error, :not_authorized}
+  catch
+    _, _ -> {:error, :unavailable}
+  end
+
+  def withdraw_offer(_, _), do: {:error, :unsupported_reason}
+
   @doc "Get local health without request content, paths, certificates or identifiers."
   @spec status(t()) :: {:ok, map()} | error()
   def status(worker), do: call(worker, :status)
@@ -178,9 +192,10 @@ defmodule IxwayWorker.Controller do
     worker = %__MODULE__{
       pid: self(),
       table: :ets.new(__MODULE__, [:protected]),
-      latch: :atomics.new(2, [])
+      latch: :atomics.new(3, [])
     }
 
+    if cfg.registration == :pending, do: :ets.insert(worker.table, {:runtime_owner, owner})
     consent? = cfg.consent?
     cfg = %{cfg | consent?: fn -> Process.alive?(owner) and consent?.() === true end}
 
@@ -407,6 +422,12 @@ defmodule IxwayWorker.Controller do
   @impl true
   def handle_info({:DOWN, _, :process, owner, _}, %{owner: owner} = state),
     do: {:stop, :normal, state}
+
+  def handle_info({:withdraw_offer, reason, wall, mono}, state)
+      when reason in [:paused, :draining] do
+    Publication.notify_withdrawal(state, reason, wall, mono)
+    {:noreply, state}
+  end
 
   def handle_info(:check_consent, %{retired: nil} = state) do
     if Admission.allowed?(state.worker, state.cfg.consent?) do
