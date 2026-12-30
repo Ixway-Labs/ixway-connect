@@ -89,3 +89,71 @@ import Testing
   #expect(model.view.unconfirmedSignIn == true && !model.view.revoked)
   #expect(Dashboard(model: model).status == "Check access")
 }
+
+@MainActor @Test func grantDeadlineIsIndependentOfTheRenewableCredential() {
+  let model = AccessModel()
+  model.registered = true
+  model.view.project = "Example"
+  model.view.port = 46783
+  model.view.state = .ready
+  model.view.reviewID = UUID()
+  model.view.expires = .now.addingTimeInterval(-60)
+  model.view.grantExpires = .now.addingTimeInterval(3600)
+  let dashboard = Dashboard(model: model)
+
+  #expect(!model.view.grantExpired)
+  #expect(model.view.offersProxySetup)
+  #expect(model.view.canReviewTools)
+  #expect(model.view.canApplyReview)
+  #expect(dashboard.status == "Proxy running")
+
+  // The consent deadline can pass while the settings review is open.
+  model.view.grantExpires = .now
+  #expect(model.view.grantExpired)
+  #expect(!model.view.offersProxySetup)
+  #expect(!model.view.canReviewTools)
+  #expect(!model.view.canApplyReview)
+  #expect(dashboard.status == "Access expired")
+  #expect(dashboard.accessProblem?.contains("restore") == true)
+  model.view.port = nil
+  #expect(!model.view.offersProxySetup)
+  #expect(dashboard.status == "Access expired")
+}
+
+@MainActor @Test func recoveryAndConflictsKeepTheirOwnInstructionsAfterExpiry() {
+  let model = AccessModel()
+  model.registered = true
+  model.view.project = "Example"
+  model.view.grantExpires = .now.addingTimeInterval(-60)
+  let dashboard = Dashboard(model: model)
+  model.view.issue = .conflict
+  #expect(dashboard.accessProblem == ConnectionIssue.conflict.message)
+  model.view.issue = .pendingRecovery
+  model.view.recovery = true
+  #expect(dashboard.accessProblem == ConnectionIssue.pendingRecovery.message)
+  #expect(!model.view.offersProxySetup)
+  model.view.revoked = true
+  #expect(dashboard.status == "Access revoked")
+  model.serviceError = "Service did not reply."
+  #expect(dashboard.accessProblem == model.serviceError)
+}
+
+@Test func toolReviewRequiresTheCurrentRunningConnection() {
+  var view = AccessView()
+  #expect(!view.offersProxySetup)
+  view.project = "Example"
+  view.grantExpires = .now.addingTimeInterval(3600)
+  #expect(view.offersProxySetup)
+  #expect(!view.canReviewTools)
+  view.port = 46784
+  #expect(view.canReviewTools)
+  #expect(!view.canApplyReview)
+  view.reviewID = UUID()
+  #expect(view.canApplyReview)
+  for flag in [\AccessView.revoked, \.credentialMissing, \.recovery, \.operationPending] {
+    var blocked = view
+    blocked[keyPath: flag] = true
+    #expect(!blocked.canReviewTools)
+    #expect(!blocked.canApplyReview)
+  }
+}

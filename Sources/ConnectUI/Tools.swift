@@ -5,15 +5,15 @@ extension Dashboard {
   @ViewBuilder var tools: some View {
     let available = access.tools.filter { !$0.configured }
     heading("Tool settings")
-    if !available.isEmpty {
+    if !available.isEmpty && !access.grantExpired {
       Text(
         "Review your changes before saving. A shell, project folder or managed setting can override the files visible to this service. Verify each route from your usual working directory."
       )
       .foregroundStyle(.secondary)
     }
-    if available.count > 1 {
+    if available.count > 1 && !access.grantExpired {
       Button("Review both tools…") { model.send(.review(available.map(\.id))) }
-        .buttonStyle(.borderedProminent).disabled(access.port == nil || access.revoked)
+        .buttonStyle(.borderedProminent).disabled(!access.canReviewTools)
     }
     ForEach(access.tools) { tool in
       GroupBox {
@@ -34,9 +34,9 @@ extension Dashboard {
                   .secondary)
             }
             Button("Disconnect \(toolName(tool.id))…") { decision = .restore([tool.id]) }
-          } else {
+          } else if !access.grantExpired {
             Button("Review \(toolName(tool.id))…") { model.send(.review([tool.id])) }
-              .disabled(access.port == nil || access.revoked)
+              .disabled(!access.canReviewTools)
           }
           DisclosureGroup("Use on a remote machine") {
             VStack(alignment: .leading, spacing: 6) {
@@ -55,9 +55,15 @@ struct Changes: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 15) {
       heading("Review local settings")
-      Text(
-        "Close these tools before saving. Connect adds a different local credential to each file and keeps the original for restoration."
-      )
+      if model.view.grantExpired {
+        Text(
+          "Gateway access expired. Cancel this review. In Service, restore any connected tools and remove local access."
+        )
+      } else {
+        Text(
+          "Close these tools before saving. Connect adds a different local credential to each file and keeps the original for restoration."
+        )
+      }
       ScrollView {
         VStack(alignment: .leading, spacing: 15) {
           ForEach(model.view.review) { row in
@@ -80,12 +86,12 @@ struct Changes: View {
         Spacer()
         Button("Cancel") { model.reviewOpened = false }.keyboardShortcut(.cancelAction)
         Button("Apply changes") {
-          if let id = model.view.reviewID {
+          if model.view.canApplyReview, let id = model.view.reviewID {
             model.reviewOpened = false
             model.send(.apply(id))
           }
         }.buttonStyle(.borderedProminent)
-          .disabled(model.view.reviewID == nil || model.busy || model.view.port == nil)
+          .disabled(!model.view.canApplyReview || model.busy)
       }
     }
     .padding(20).frame(width: 380, height: 440)

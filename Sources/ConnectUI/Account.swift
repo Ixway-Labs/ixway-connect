@@ -2,7 +2,31 @@ import ConnectServiceCore
 import ServiceManagement
 import SwiftUI
 
+// These flags control the UI. The service owns authorization.
+// A short-lived credential can still be renewed until the grant itself expires.
+extension AccessView {
+  var grantExpired: Bool { grantExpires.map { $0 <= .now } ?? false }
+
+  var offersProxySetup: Bool {
+    project != nil && !revoked && !credentialMissing && !recovery && !grantExpired
+  }
+
+  var canReviewTools: Bool { offersProxySetup && port != nil && !operationPending }
+  var canApplyReview: Bool { canReviewTools && reviewID != nil }
+}
+
 extension Dashboard {
+  var accessProblem: String? {
+    if let error = model.serviceError { return error }
+    if access.project != nil && access.grantExpired && !access.revoked && !access.credentialMissing
+      && (access.issue == nil || access.issue == .expired)
+    {
+      return
+        "Gateway access expired. In Service, restore any connected tools and remove local access. Then sign in again."
+    }
+    return access.issue?.message
+  }
+
   @ViewBuilder var messages: some View {
     if access.unconfirmedSignIn == true && (access.issue != .uncertain || model.serviceError != nil)
     {
@@ -12,7 +36,7 @@ extension Dashboard {
       )
       .padding(12).background(Color.orange.opacity(0.13), in: RoundedRectangle(cornerRadius: 10))
     }
-    if let problem = model.serviceError ?? access.issue?.message {
+    if let problem = accessProblem {
       Label(problem, systemImage: "exclamationmark.triangle")
         .padding(12).background(Color.orange.opacity(0.13), in: RoundedRectangle(cornerRadius: 10))
     } else if let feedback = model.feedback {
@@ -24,10 +48,17 @@ extension Dashboard {
   var setup: some View {
     VStack(alignment: .leading, spacing: 12) {
       if model.requiresApproval || model.unavailable {
-        heading("Allow the background service")
-        Text(
-          "Open System Settings → General → Login Items & Extensions. Allow Ixway Connect to run in the background. Return here to check the service."
-        )
+        if model.registered && model.unavailable {
+          heading("Reconnect to the service")
+          Text(
+            "The background service is enabled but did not respond. Choose Check status to retry. If it remains unavailable, check Login Items in System Settings."
+          )
+        } else {
+          heading("Allow the background service")
+          Text(
+            "Open System Settings → General → Login Items & Extensions. Allow Ixway Connect to run in the background. Return here to check the service."
+          )
+        }
         Button("Open Login Items") { SMAppService.openSystemSettingsLoginItems() }
           .buttonStyle(.borderedProminent)
       } else {
@@ -71,9 +102,15 @@ extension Dashboard {
         Text(
           "Use your organization’s gateway address. Your browser will open to confirm your identity and select a project."
         )
-        TextField("Gateway address", text: $model.url, prompt: Text("https://gateway.example"))
+        VStack(alignment: .leading, spacing: 4) {
+          Text("Gateway address").accessibilityHidden(true)
+          TextField(
+            "Gateway address", text: $model.url, prompt: Text(verbatim: "https://gateway.example")
+          )
           .textFieldStyle(.roundedBorder).controlSize(.large)
+          .accessibilityLabel("Gateway address")
           .onSubmit { if !model.url.isEmpty { model.send(.signIn(model.url)) } }
+        }
         Button("Continue in browser", systemImage: "arrow.up.right.square") {
           model.send(.signIn(model.url))
         }
@@ -115,9 +152,19 @@ extension Dashboard {
           .foregroundStyle(.secondary)
       }
       if let grant = access.grantExpires {
-        Text("Renewable until \(grant.formatted())")
+        if access.grantExpired {
+          Text("Grant expired \(grant.formatted())")
+        } else {
+          Text("Renewable until \(grant.formatted())")
+        }
       }
-      if let expiry = access.expires { Text("Credential expires \(expiry.formatted())") }
+      if let expiry = access.expires {
+        if expiry <= .now {
+          Text("Credential expired \(expiry.formatted())")
+        } else {
+          Text("Credential expires \(expiry.formatted())")
+        }
+      }
       Text(
         access.expires == nil
           ? "Check trace permission in the browser"
@@ -127,15 +174,21 @@ extension Dashboard {
       if let port = access.port {
         Text(verbatim: "127.0.0.1:\(port)").font(.body.monospaced())
       }
-      if !access.revoked && !access.credentialMissing && !access.recovery {
+      if access.port != nil || access.offersProxySetup {
         HStack {
-          Button(access.port == nil ? "Start proxy" : "Stop proxy") {
-            model.send(access.port == nil ? .start : .stop)
+          if access.port != nil {
+            Button("Stop proxy") { model.send(.stop) }
+          } else {
+            Button("Start proxy") { model.send(.start) }
           }
-          Button("Run doctor") { model.send(.diagnose) }
-            .disabled(access.port == nil)
-          Button("Renew") { model.send(.rotate) }
+          if access.offersProxySetup {
+            Button("Run doctor") { model.send(.diagnose) }
+              .disabled(access.port == nil)
+            Button("Renew") { model.send(.rotate) }
+          }
         }
+      }
+      if access.offersProxySetup {
         Text(
           "Doctor checks each model through the local proxy without generating text. It can renew expiring access."
         )
