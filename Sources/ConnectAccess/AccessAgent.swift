@@ -5,7 +5,7 @@ import Foundation
 
 /// This pointer is also in the service Keychain. It contains enough metadata to
 /// recover tool settings even after a grant expires or is withdrawn.
-struct Binding: Codable, Sendable {
+struct Binding: Codable, Sendable, Equatable {
   static let index = UUID(uuidString: "25ac338d-98b0-4c1c-b675-fc70c88fb8dd")!
   let version: Int
   let slot: UUID
@@ -37,6 +37,41 @@ struct Binding: Codable, Sendable {
       throw ConnectionIssue.keychain
     }
     return try ProxyScope(origin: origin, projectID: projectID, tools: tools)
+  }
+}
+
+/// A pending local deletion replaces the account pointer. It carries no
+/// credential or grant authority and cannot decode as a resumable account.
+struct LocalRemoval: Sendable {
+  private static let kind = "ixway.connect.local-removal.v1"
+  let slot: UUID
+  let localID: UUID
+
+  init(_ binding: Binding) {
+    slot = binding.slot
+    localID = binding.localID
+  }
+
+  init?(_ bytes: Data) {
+    let fields = String(decoding: bytes, as: UTF8.self).components(separatedBy: " ")
+    guard fields.count == 3, fields[0] == Self.kind,
+      let slot = UUID(uuidString: fields[1]), let localID = UUID(uuidString: fields[2]),
+      slot != localID, slot != Binding.index, localID != Binding.index
+    else { return nil }
+    self.slot = slot
+    self.localID = localID
+    guard bytes == data else { return nil }
+  }
+
+  var data: Data { Data("\(Self.kind) \(slot.uuidString) \(localID.uuidString)".utf8) }
+
+  func finish(in store: any AccessSecretStore, grantRemoved: Bool = false) throws {
+    // A restart has no live vault. Repeating a deletion is safe, but only
+    // while the exact original marker is still the current account pointer.
+    for id in grantRemoved ? [localID, Binding.index] : [slot, localID, Binding.index] {
+      guard try store.read(Binding.index) == data else { throw ConnectionIssue.keychain }
+      try store.remove(id)
+    }
   }
 }
 
@@ -85,6 +120,7 @@ public actor AccessAgent {
   private var busy = false
   private var gateway = GatewayReachability()
   private var account: Binding?
+  private var removal: LocalRemoval?
   private var vault: GrantVault?
   private var proxy: LoopbackProxy?
   private var settings: ToolConfigurations?
@@ -113,7 +149,12 @@ public actor AccessAgent {
     defer { busy = false }
     do {
       issue = nil
+      removal = nil
       guard let data = try store.read(Binding.index) else { return }
+      if let pending = LocalRemoval(data) {
+        removal = pending
+        return
+      }
       let saved = try JSONDecoder().decode(Binding.self, from: data)
       try attach(saved, create: false)
       if saved.enabled { try await start() }
@@ -151,6 +192,12 @@ public actor AccessAgent {
     defer { busy = false }
     issue = nil
     do {
+      if let removal {
+        guard case .forget = command else { throw ConnectionIssue.removalPending }
+        try removal.finish(in: store)
+        self.removal = nil
+        return await snapshot()
+      }
       if case .signIn(let origin) = command {
         let url = try await signIn(origin)
         var view = await snapshot()
@@ -165,6 +212,12 @@ public actor AccessAgent {
         return await snapshot()
       }
       guard browser == nil, let vault, let settings, let proxy else { throw ConnectionIssue.stale }
+      switch command {
+      case .stop, .revoke, .recover:
+        break
+      default:
+        guard try !settings.status().pendingRecovery else { throw ConnectionIssue.pendingRecovery }
+      }
       switch command {
       case .start:
         try await start()
@@ -212,6 +265,11 @@ public actor AccessAgent {
     } catch {
       issue = problem(error)
       if issue == .unavailable && account != nil { gateway.record(false) }
+      if issue == .pendingRecovery {
+        proxy?.stop()
+        await vault?.stop()
+        current.update(.stopped)
+      }
     }
     return await snapshot()
   }
@@ -313,6 +371,7 @@ public actor AccessAgent {
     current.update(.stopped)
     gateway = GatewayReachability()
     if var saved = account, saved.enabled {
+      try requireCurrent(saved)
       saved.enabled = false
       try saved.save(to: store)
       account = saved
@@ -332,14 +391,30 @@ public actor AccessAgent {
 
   private func forget() async throws {
     guard let binding = account, let settings, let vault else { throw ConnectionIssue.stale }
-    let status = try settings.status()
-    guard !status.pendingRecovery else { throw ConnectionIssue.pendingRecovery }
-    guard status.configured.isEmpty else { throw ConnectionIssue.mustRestore }
+    func requireRestored() throws {
+      let status = try settings.status()
+      guard !status.pendingRecovery else { throw ConnectionIssue.pendingRecovery }
+      guard status.configured.isEmpty else { throw ConnectionIssue.mustRestore }
+    }
+    try requireRestored()
+    try requireCurrent(binding)
     try await stop()
-    try await vault.forget()
-    try store.remove(Binding.index)
+    guard let stopped = account else { throw ConnectionIssue.stale }
+    try requireRestored()
+    try requireCurrent(stopped)
+    let pending = LocalRemoval(stopped)
+    try store.write(pending.data, for: Binding.index)
+    removal = pending
     clear()
-    try store.remove(binding.localID)
+    try await vault.forget(whileIndexedBy: pending)
+    try pending.finish(in: store, grantRemoved: true)
+    removal = nil
+  }
+
+  private func requireCurrent(_ binding: Binding) throws {
+    guard let data = try store.read(Binding.index),
+      (try? JSONDecoder().decode(Binding.self, from: data)) == binding
+    else { throw ConnectionIssue.keychain }
   }
 
   private func diagnose() async throws {
@@ -368,8 +443,14 @@ public actor AccessAgent {
     guard let binding = account, let settings, let vault, let proxy else {
       if browser == nil {
         do {
-          view.canUnregister = try store.read(Binding.index) == nil
-          if !view.canUnregister { view.issue = .keychain }
+          let saved = try store.read(Binding.index)
+          if let removal {
+            view.issue = saved == removal.data ? .removalPending : .keychain
+          } else if saved != nil {
+            view.issue = .keychain
+          } else {
+            view.canUnregister = true
+          }
         } catch { view.issue = .keychain }
       }
       return view
@@ -408,13 +489,16 @@ public actor AccessAgent {
         view.expires = grant.expires
         view.grantExpires = grant.grantExpires
         view.traces = grant.traceToken != nil
-        if grant.grantExpires <= Date() { view.issue = .expired }
+        if grant.grantExpires <= Date() && !view.recovery { view.issue = .expired }
       } else {
         view.revoked = binding.revocationConfirmed == true
         view.credentialMissing = !view.revoked
-        if !view.revoked { view.issue = .stale }
+        if !view.revoked && !view.recovery && view.issue == nil { view.issue = .stale }
       }
-    } catch { view.issue = issue ?? problem(error) }
+    } catch {
+      view.issue = issue ?? problem(error)
+      if view.issue == .pendingRecovery { view.recovery = true }
+    }
     return view
   }
 

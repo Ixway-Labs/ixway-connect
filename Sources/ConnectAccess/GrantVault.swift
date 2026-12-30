@@ -65,7 +65,11 @@ actor GrantVault: ProxyIssuer {
       let grant: Grant
       if let change {
         grant = try await change.value
-      } else if let current = try load(), current.expires.timeIntervalSinceNow > 45 {
+      } else if let current = try load(),
+        current.expires.timeIntervalSinceNow > 45 || current.expiresAt == current.grantExpiresAt
+      {
+        // Renewal cannot extend a credential at the fixed consent deadline.
+        // The exact expiry check below still applies to every use.
         grant = current
       } else {
         grant = try await rotate()
@@ -122,10 +126,13 @@ actor GrantVault: ProxyIssuer {
     } catch { throw ConnectionIssue.uncertain }
   }
 
-  func forget() async throws {
+  func forget(whileIndexedBy marker: LocalRemoval) async throws {
     suspended = true
     guard !revoking else { throw ConnectionIssue.busy }
     if let change { _ = await change.result }
+    guard marker.slot == slot, try store.read(Binding.index) == marker.data else {
+      throw ConnectionIssue.keychain
+    }
     try store.remove(slot)
   }
 }

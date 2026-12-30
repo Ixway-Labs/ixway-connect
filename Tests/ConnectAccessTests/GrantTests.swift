@@ -1,10 +1,10 @@
-import ConnectProxy
 import ConnectServiceCore
 import CryptoKit
 import Foundation
 import Testing
 
 @testable import ConnectAccess
+@testable import ConnectProxy
 
 private func encode(_ bytes: Data) -> String {
   bytes.base64EncodedString().replacingOccurrences(of: "=", with: "")
@@ -29,7 +29,7 @@ private actor Server: Issuer {
   nonisolated let origin = "https://gateway.example"
   enum Mode {
     case normal, foreign, missing, duplicate, offline, lost, changed, expired, denied, badFamily,
-      trace
+      trace, extended
   }
   private let mode: Mode
   private(set) var calls = 0
@@ -54,7 +54,7 @@ private actor Server: Issuer {
         ],
       ],
       "expires_at": Int64(Date().timeIntervalSince1970) + lifetime,
-      "grant_expires_at": until,
+      "grant_expires_at": mode == .extended && n > 0 ? until + 1 : until,
       "refresh_token": token(
         "ixr_" + (mode == .badFamily && n > 0 ? UUID() : family).uuidString.lowercased() + "_",
         n + 20),
@@ -180,7 +180,7 @@ private func fixture(_ api: Server) async throws -> (GrantVault, MemoryStore, UU
 }
 
 @Test func failuresAfterSubmissionSurviveRestartAndNeverReplay() async throws {
-  for mode in [Server.Mode.lost, .denied, .changed, .expired, .badFamily, .trace] {
+  for mode in [Server.Mode.lost, .denied, .changed, .expired, .badFamily, .trace, .extended] {
     let api = Server(mode)
     let (vault, store, slot, scope) = try await fixture(api)
     await #expect(throws: ProxyError.signedOut) { _ = try await vault.credential(for: .codex) }
@@ -189,7 +189,11 @@ private func fixture(_ api: Server) async throws -> (GrantVault, MemoryStore, UU
     await #expect(throws: ConnectionIssue.uncertain) { try await reopened.resume() }
     await #expect(throws: ConnectionIssue.uncertain) { _ = try await reopened.rotate() }
     #expect(await api.calls == 1)
-    try await reopened.forget()
+    let marker = try #require(
+      LocalRemoval(
+        Data("ixway.connect.local-removal.v1 \(slot.uuidString) \(UUID().uuidString)".utf8)))
+    store.write(marker.data, for: Binding.index)
+    try await reopened.forget(whileIndexedBy: marker)
     #expect(store.read(slot) == nil)
   }
 }
@@ -212,18 +216,23 @@ private final class LockedStore: AccessSecretStore, @unchecked Sendable {
   private let store = MemoryStore()
   private let lock = NSLock()
   private var locked = true
-  private var failOnForget = false
+  private var deniedRemoval: UUID?
+  private var denyIndexWrite = false
   func unlock() { lock.withLock { locked = false } }
-  func interruptForget() { lock.withLock { failOnForget = true } }
+  func interruptForget(_ id: UUID? = Binding.index) { lock.withLock { deniedRemoval = id } }
+  func interruptIndexWrite(_ reject: Bool) { lock.withLock { denyIndexWrite = reject } }
   func read(_ id: UUID) throws -> Data? {
     if lock.withLock({ locked }) { throw ConnectionIssue.keychain }
     return store.read(id)
   }
   func remove(_ id: UUID) throws {
-    if id == Binding.index && lock.withLock({ failOnForget }) { throw ConnectionIssue.keychain }
+    if lock.withLock({ deniedRemoval == id }) { throw ConnectionIssue.keychain }
     store.remove(id)
   }
-  func write(_ bytes: Data, for id: UUID) { store.write(bytes, for: id) }
+  func write(_ bytes: Data, for id: UUID) throws {
+    if id == Binding.index && lock.withLock({ denyIndexWrite }) { throw ConnectionIssue.keychain }
+    store.write(bytes, for: id)
+  }
 }
 
 @Test func unlockRestoresSavedAccountAndMissingCredentialsCannotConfirmRevocation() async throws {
@@ -242,7 +251,7 @@ private final class LockedStore: AccessSecretStore, @unchecked Sendable {
   var saved = try Binding(JSONDecoder().decode(Grant.self, from: bytes))
   saved.enabled = false
   _ = try LocalIdentity(keyID: saved.localID, scope: saved.scope(), store: store, create: true)
-  store.write(bytes, for: saved.slot)
+  try store.write(bytes, for: saved.slot)
   try saved.save(to: store)
   let reopened = await agent.perform(.retrySession)
   #expect(reopened.issue == nil)
@@ -250,13 +259,13 @@ private final class LockedStore: AccessSecretStore, @unchecked Sendable {
   #expect(reopened.projectID == project)
   store.interruptForget()
   let interrupted = await agent.perform(.forget)
-  #expect(interrupted.credentialMissing)
+  #expect(interrupted.issue == .removalPending)
+  #expect(!interrupted.canUnregister)
   #expect(!interrupted.revoked)
   let restarted = AccessAgent(secrets: store, home: home, environment: [:])
   let missing = await restarted.perform(.retrySession)
-  #expect(missing.credentialMissing && !missing.revoked)
-  #expect(!missing.canUnregister)
-  #expect(missing.issue == .stale)
+  #expect(!missing.revoked && !missing.canUnregister)
+  #expect(missing.issue == .removalPending)
 }
 
 @Test func rejectedSignInLeavesNoUninstallObligation() async throws {
@@ -350,4 +359,186 @@ private final class LockedStore: AccessSecretStore, @unchecked Sendable {
   #expect(current.projectID == fresh.projectID && current.issue == nil)
   #expect(!current.revoked && current.port == nil && current.reachable == nil)
   #expect(await api.calls == 0)
+}
+
+@Test func finalCredentialsRemainUsableOnlyUntilTheGrantDeadline() async throws {
+  let api = Server()
+  let base = try JSONDecoder().decode(Grant.self, from: await api.grant(0))
+  let slot = UUID()
+  let store = MemoryStore()
+  let vault = GrantVault(slot: slot, store: store, api: api, scope: try base.scope())
+  func setDeadline(_ deadline: Int64) throws {
+    let grant = Grant(
+      issuer: base.issuer, projectID: base.projectID, projectName: base.projectName,
+      expiresAt: deadline, grantExpiresAt: deadline, refreshToken: base.refreshToken,
+      traceToken: nil, tools: base.tools)
+    store.write(try JSONEncoder().encode(grant), for: slot)
+  }
+  try setDeadline(Int64(Date().timeIntervalSince1970) + 40)
+  try await vault.resume()
+  for tool in [ProxyTool.codex, .claudeCode, .codex, .claudeCode] {
+    _ = try await vault.credential(for: tool)
+  }
+  try setDeadline(Int64(Date().timeIntervalSince1970))
+  await #expect(throws: ProxyError.signedOut) { _ = try await vault.credential(for: .codex) }
+  await #expect(throws: ConnectionIssue.expired) { _ = try await vault.rotate() }
+  await #expect(throws: ConnectionIssue.expired) { try await vault.resume() }
+  #expect(await api.calls == 0)
+}
+
+private struct RemovalFixture {
+  let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+  let store = LockedStore()
+  let saved: Binding
+  let identity: LocalIdentity
+
+  init() async throws {
+    store.unlock()
+    let bytes = try await Server().grant(0)
+    var account = try Binding(JSONDecoder().decode(Grant.self, from: bytes))
+    account.enabled = false
+    saved = account
+    identity = try LocalIdentity(
+      keyID: saved.localID, scope: saved.scope(), store: store, create: true)
+    try store.write(bytes, for: saved.slot)
+    try saved.save(to: store)
+    try FileManager.default.createDirectory(
+      at: home, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+  }
+
+  func reopen() async -> AccessAgent {
+    let agent = AccessAgent(secrets: store, home: home, environment: [:])
+    await agent.restoreSession()
+    return agent
+  }
+
+  func close() { try? FileManager.default.removeItem(at: home) }
+}
+
+@Test(arguments: [0, 1, 2])
+func failedLocalDeletionRemainsPendingUntilExplicitRetry(step: Int) async throws {
+  let fixture = try await RemovalFixture()
+  defer { fixture.close() }
+  let store = fixture.store
+  let ids = [fixture.saved.slot, fixture.saved.localID, Binding.index]
+  let unrelated = UUID()
+  try store.write(Data([1]), for: unrelated)
+  let agent = await fixture.reopen()
+  store.interruptForget(ids[step])
+  let interrupted = await agent.perform(.forget)
+  #expect(interrupted.issue == .removalPending && !interrupted.canUnregister)
+  #expect(!interrupted.revoked && !interrupted.recovery && interrupted.port == nil)
+  let reopened = await fixture.reopen()
+  let pending = await reopened.perform(.inspect)
+  try #require(pending.issue == .removalPending && pending.project == nil)
+  let marker = try store.read(Binding.index)
+  for command in [AccessCommand.rotate, .recover, .restore(["codex"]), .revoke] {
+    let denied = await reopened.perform(command)
+    #expect(denied.issue == .removalPending && !denied.canUnregister)
+    #expect(try store.read(Binding.index) == marker)
+  }
+  store.interruptForget(nil)
+  let cleared = await reopened.perform(.forget)
+  #expect(cleared.canUnregister && !cleared.revoked && cleared.issue == nil)
+  for id in ids { #expect(try store.read(id) == nil) }
+  #expect(try store.read(unrelated) == Data([1]))
+}
+
+@Test func failedMarkerWritePreservesTheStoppedAccount() async throws {
+  let fixture = try await RemovalFixture()
+  defer { fixture.close() }
+  let store = fixture.store
+  let agent = await fixture.reopen()
+  let initial = try store.read(Binding.index)
+  store.interruptIndexWrite(true)
+  let refused = await agent.perform(.forget)
+  #expect(refused.issue == .keychain && !refused.canUnregister)
+  #expect(try store.read(Binding.index) == initial)
+  #expect(try store.read(fixture.saved.slot) != nil)
+  #expect(try store.read(fixture.saved.localID) != nil)
+  store.interruptIndexWrite(false)
+  let reopened = await fixture.reopen()
+  #expect(await reopened.perform(.inspect).projectID == fixture.saved.projectID)
+  #expect(await reopened.perform(.forget).canUnregister)
+}
+
+@Test func staleRemovalCannotDeleteAReplacementAccount() async throws {
+  let fixture = try await RemovalFixture()
+  defer { fixture.close() }
+  let store = fixture.store
+  let agent = await fixture.reopen()
+  store.interruptForget(fixture.saved.slot)
+  let interrupted = await agent.perform(.forget)
+  try #require(interrupted.issue == .removalPending)
+  store.interruptForget(nil)
+  let bytes = try await Server().grant(0)
+  var replacement = try Binding(JSONDecoder().decode(Grant.self, from: bytes))
+  replacement.enabled = false
+  _ = try LocalIdentity(
+    keyID: replacement.localID, scope: replacement.scope(), store: store, create: true)
+  try store.write(bytes, for: replacement.slot)
+  try replacement.save(to: store)
+  let savedIndex = try store.read(Binding.index)
+  let refused = await agent.perform(.forget)
+  #expect(refused.issue == .keychain && !refused.canUnregister)
+  #expect(try store.read(Binding.index) == savedIndex)
+  #expect(try store.read(replacement.slot) != nil)
+  #expect(try store.read(replacement.localID) != nil)
+  #expect(try store.read(fixture.saved.slot) != nil)
+}
+
+@Test func localRemovalRejectsUnexpectedFormatOrAliasedKeys() throws {
+  let label = "ixway.connect.local-removal.v1"
+  let id = UUID().uuidString
+  let index = Binding.index.uuidString
+  for marker in [
+    "\(label) \(id) \(id)", "\(label) \(index) \(id)", "\(label) \(id) \(index)",
+    "\(label) \(id) missing", "ixway.connect.local-removal.v2 \(id) \(UUID().uuidString)",
+    "other \(id) \(UUID().uuidString)", "\(label) \(id) \(UUID().uuidString) extra",
+  ] {
+    #expect(LocalRemoval(Data(marker.utf8)) == nil)
+  }
+}
+
+@Test func interruptedSettingsRecoveryProtectsLocalKeysAfterGrantLoss() async throws {
+  let fixture = try await RemovalFixture()
+  defer { fixture.close() }
+  let files = try ConfigurationFiles(home: fixture.home)
+  let journal = ConfigurationJournal(files: files, identity: fixture.identity)
+  let path = ".codex/config.toml"
+  let original = FileImage(Data("# Previous\n".utf8), mode: 0o640)
+  let installed = FileImage(Data("# Current\n".utf8))
+  let managed = ManagedFile(
+    path: path, original: original, installed: installed.fingerprint, port: 46782)
+  try files.locked {
+    try files.replace(path, with: original, expecting: nil)
+    try journal.transact(
+      [FileChange(path: path, before: original, after: installed)],
+      current: journal.load(), managed: [.codex: managed])
+    _ = try journal.prepare(
+      [FileChange(path: path, before: installed, after: original)], current: journal.load())
+    try files.replace(path, with: original, expecting: installed.fingerprint)
+  }
+  // The process stopped before committing the final journal change.
+  try fixture.store.remove(fixture.saved.slot)
+  let agent = await fixture.reopen()
+  let before = try fixture.store.read(Binding.index)
+  for action in [AccessCommand.rotate, .restore(["codex"]), .forget, .diagnose] {
+    let blocked = await agent.perform(action)
+    #expect(blocked.recovery && blocked.issue == .pendingRecovery && !blocked.canUnregister)
+    #expect(blocked.port == nil && !blocked.revoked)
+    #expect(try fixture.store.read(Binding.index) == before)
+    #expect(try fixture.store.read(fixture.saved.localID) != nil)
+    #expect(try files.read(path) == original)
+  }
+  let recovered = await agent.perform(.recover)
+  #expect(!recovered.recovery && recovered.credentialMissing)
+  #expect(try files.read(path) == installed)
+  let protected = await agent.perform(.forget)
+  #expect(protected.issue == .mustRestore && !protected.canUnregister)
+  _ = await agent.perform(.restore(["codex"]))
+  #expect(try files.read(path) == original)
+  let removed = await agent.perform(.forget)
+  #expect(removed.canUnregister && !removed.revoked)
+  #expect(try fixture.store.read(fixture.saved.localID) == nil)
 }

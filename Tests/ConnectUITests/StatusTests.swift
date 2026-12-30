@@ -66,3 +66,11 @@ import Testing
   model.view.issue = .invalidGrant
   #expect(Dashboard(model: model).status == "Access declined")
 }
+
+@MainActor @Test func localRemovalIsDistinctFromGatewayRevocation() {
+  let model = AccessModel()
+  model.registered = true
+  model.view = AccessView(issue: .removalPending)
+  #expect(Dashboard(model: model).status == "Removal pending")
+  #expect(!model.view.revoked && !model.view.canUnregister)
+}

@@ -16,7 +16,7 @@ public enum AccessCommand: Codable, Sendable {
 public enum ConnectionIssue: String, Codable, Sendable, Error {
   case origin, unavailable, interrupted, denied, expired, invalidGrant, uncertain, busy
   case keychain, listener, conflict, pendingRecovery, invalidReview, service, mustRestore,
-    wrongScope, noTools, stale
+    wrongScope, noTools, stale, removalPending
 
   public var message: String {
     switch self {
@@ -37,6 +37,8 @@ public enum ConnectionIssue: String, Codable, Sendable, Error {
       "The local port is unavailable. Stop the conflicting listener or restore the tool settings."
     case .conflict:
       "A tool setting, policy or file changed. Review it before continuing. Your changes were preserved."
+    case .removalPending:
+      "Local removal is incomplete. Unlock Keychain and retry before removing the login item."
     case .pendingRecovery:
       "A previous settings change was interrupted. Recover it before continuing."
     case .invalidReview: "Your review expired or changed. Preview the files again."

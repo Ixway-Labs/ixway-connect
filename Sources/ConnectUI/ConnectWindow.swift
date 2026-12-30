@@ -146,6 +146,7 @@ struct Dashboard: View {
     if model.unavailable { return "Service unreachable" }
     if access.operationPending { return "Checking last action" }
     if access.awaitingBrowser { return "Waiting for browser" }
+    if access.issue == .removalPending { return "Removal pending" }
     if access.project == nil { return "Service on" }
     if access.revoked { return "Access revoked" }
     if access.credentialMissing { return "Credential missing" }

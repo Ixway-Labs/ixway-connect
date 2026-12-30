@@ -44,7 +44,9 @@ extension Dashboard {
 
   var signIn: some View {
     VStack(alignment: .leading, spacing: 12) {
-      if access.issue == .keychain && !access.canUnregister {
+      if access.issue == .removalPending {
+        finishRemoval
+      } else if access.issue == .keychain && !access.canUnregister {
         heading("Reopen saved access")
         Text(
           "Unlock Keychain and retry the saved connection. Your settings have not been replaced.")
@@ -78,6 +80,16 @@ extension Dashboard {
     }
   }
 
+  var finishRemoval: some View {
+    VStack(alignment: .leading, spacing: 8) {
+      heading("Finish removing local access")
+      Text(
+        "This removes credentials from this Mac only. Check Personal connections in the browser to revoke gateway access."
+      )
+      Button("Retry local removal") { model.send(.forget) }
+    }
+  }
+
   func personal(_ origin: String) -> some View {
     Group {
       if let site = URL(string: origin + "/me/connect"), site.scheme == "https" {
@@ -107,7 +119,7 @@ extension Dashboard {
       if let port = access.port {
         Text(verbatim: "127.0.0.1:\(port)").font(.body.monospaced())
       }
-      if !access.revoked && !access.credentialMissing {
+      if !access.revoked && !access.credentialMissing && !access.recovery {
         HStack {
           Button(access.port == nil ? "Start proxy" : "Stop proxy") {
             model.send(access.port == nil ? .start : .stop)
@@ -124,7 +136,7 @@ extension Dashboard {
         Label(
           "Local credential missing. Check the grant in Personal connections.",
           systemImage: "key.slash")
-      } else {
+      } else if access.revoked {
         Label("Gateway access revoked", systemImage: "lock.slash")
       }
     }
@@ -142,6 +154,7 @@ extension Dashboard {
     if !model.registered || model.unavailable {
       setup
     } else {
+      if access.issue == .removalPending { finishRemoval }
       heading("Background service")
       Text(
         "The local proxy continues running when you quit the app. Stopping it interrupts requests. Tools stay pointed at this Mac until disconnected."
@@ -158,7 +171,7 @@ extension Dashboard {
           Button("Revoke gateway access…", role: .destructive) { decision = .revoke }
         }
         let connected = access.tools.filter(\.configured).map(\.id)
-        if !connected.isEmpty {
+        if !connected.isEmpty && !access.recovery {
           Button("Restore connected tools…") { decision = .restore(connected) }
         }
         if access.recovery { Button("Recover settings") { model.send(.recover) } }
