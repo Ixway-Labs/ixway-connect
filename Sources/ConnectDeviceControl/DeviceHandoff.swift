@@ -38,7 +38,7 @@ private final class SessionLatch: @unchecked Sendable {
 }
 
 public enum SharingState: Equatable, Sendable {
-  case paused, waiting, offering, draining, stopped
+  case paused, waiting, confirming, offering, draining, stopped
 }
 
 /// One policy, one sequence and one physical capacity gate per approved
@@ -58,6 +58,7 @@ public enum SharingState: Equatable, Sendable {
   private let latch: SessionLatch
   private let readings: DeviceReadings
   private var installed = false
+  private var pending: Int64?
   @ObservationIgnored private lazy var reports = DeviceReports(policy: policy) { [weak self] in
     self?.interrupt()
   }
@@ -147,7 +148,9 @@ public enum SharingState: Equatable, Sendable {
       stop(.expired)
       return
     }
-    guard let identity, state == .waiting || state == .offering else { return }
+    guard let identity, state == .waiting || state == .confirming || state == .offering else {
+      return
+    }
     let fresh = link.signals(identity: identity, attempt: attempt)
     guard fresh.authorityCurrent, fresh.reconciled else {
       interrupt()
@@ -159,6 +162,11 @@ public enum SharingState: Equatable, Sendable {
     }
 
     do {
+      if pending != nil {
+        let local = try readings.readiness(session.policy, fresh.personalContention)
+        if local != .idle { interrupt(local) }
+        return
+      }
       let manual = state == .waiting
       if manual {
         reason = try readings.readiness(session.policy, fresh.personalContention)
@@ -167,24 +175,49 @@ public enum SharingState: Equatable, Sendable {
           return
         }
         try reports.resume()
-        state = .offering
+        state = .confirming
       }
       let report = try readings.sample(reports, session.policy, fresh)
       reason = report.reason
-      guard report.reason == .idle, report.availability != nil, state == .offering,
+      guard report.reason == .idle, report.availability != nil,
+        state == (manual ? .confirming : .offering),
         currentSession(receipt: session.receipt)
       else {
         interrupt()
         return
       }
-      try link.publish(report, manualResume: manual, attempt: attempt)
+      let sequence = report.sequence
+      pending = sequence
+      try link.offer(
+        report, manualResume: manual, attempt: attempt,
+        current: { [weak self] in self?.canConfirm(sequence, identity: identity) == true },
+        confirmed: { [weak self] accepted in
+          guard let self, self.pending == sequence else { return }
+          guard accepted, self.canConfirm(sequence, identity: identity) else {
+            self.interrupt()
+            return
+          }
+          self.pending = nil
+          self.state = .offering
+        })
     } catch {
       interrupt()
     }
   }
 
+  private func canConfirm(_ sequence: Int64, identity: Data) -> Bool {
+    guard pending == sequence, self.identity == identity,
+      state == .confirming || state == .offering,
+      currentSession(receipt: session.receipt), let link
+    else { return false }
+    let fresh = link.signals(identity: identity, attempt: attempt)
+    return fresh.authorityCurrent && fresh.reconciled && fresh.personalContention == false
+      && (try? readings.readiness(session.policy, fresh.personalContention)) == .idle
+  }
+
   func pause(drain: Bool = false) {
     guard state != .stopped else { return }
+    pending = nil
     state = drain ? .draining : .paused
     reason = .paused
     reports.pause()
@@ -192,7 +225,8 @@ public enum SharingState: Equatable, Sendable {
   }
 
   private func interrupt(_ cause: AvailabilityReason = .blocked) {
-    guard state == .offering || state == .waiting else { return }
+    guard state == .offering || state == .confirming || state == .waiting else { return }
+    pending = nil
     state = .paused
     reason = cause
     link?.withdraw(.interrupted, attempt: attempt)
@@ -200,6 +234,7 @@ public enum SharingState: Equatable, Sendable {
 
   func stop(_ reason: DeviceWithdrawal) {
     guard state != .stopped else { return }
+    pending = nil
     latch.stop()
     state = .stopped
     self.reason = .paused

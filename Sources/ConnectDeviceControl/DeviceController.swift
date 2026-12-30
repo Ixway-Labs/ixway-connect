@@ -38,7 +38,8 @@ import Observation
 
 public enum DeviceProblem: Equatable, Sendable {
   case unavailable, noConsent, expired, unknown, approvalPending, denied
-  case invalidPolicy, credentials, stored, changed, localReview, noWorker
+  case invalidPolicy, credentials, stored, changed, localReview, noWorker, runtimeReview,
+    runtimeUnknown
 
   public var guidance: String {
     switch self {
@@ -64,6 +65,10 @@ public enum DeviceProblem: Equatable, Sendable {
       "Identity, installation, policy or session changed. Stop and verify the existing enrollment with your operator."
     case .localReview:
       "Review a fresh inventory before sharing. Nothing was sent."
+    case .runtimeReview:
+      "Check the local plan, idle policy and independent approvals. Send fresh inventory if the review has expired. Admission remains closed."
+    case .runtimeUnknown:
+      "The worker did not confirm a safe result. Do not repeat the action. Verify the local runtime and reconcile any outstanding work with your operator."
     case .noWorker:
       "A current worker, reviewed deployment and reconciled prior work are required. Admission remains closed."
     }
@@ -103,6 +108,49 @@ public enum DeviceProblem: Equatable, Sendable {
   package var inventoryDelivery: InstalledInventoryStatus? {
     (link as? InstalledDeviceLink)?.delivery
   }
+  private var installed: InstalledDeviceLink? { link as? InstalledDeviceLink }
+  package var supportsRuntime: Bool { installed?.runtime != nil }
+  package var runtimeStep: RuntimeStep { installed?.step ?? .inactive }
+  package var runtimePlan: RuntimePlan? { installed?.plan }
+  package var residentBytes: Int64? { installed?.residentBytes }
+  package var runtimeAction: RuntimeAction? { installed?.operation }
+  package var proposedDeployment: (identity: Data, digest: String)? {
+    guard case .acknowledged = inventoryDelivery, let local = installed?.proposal() else {
+      return nil
+    }
+    return (local.identity, sha256(local.identity))
+  }
+
+  /// Installation and model loading each require a fresh decision about
+  /// the exact displayed plan. Neither decision gives permission to serve.
+  package func prepareRuntime(_ action: RuntimeAction, consent: Bool = false) async {
+    guard let installed, installed.runtime != nil, let token = attempt, !busy,
+      let handoff, inventory == nil, handoff.state == .paused, !handoff.deploymentBound
+    else { return }
+    switch action {
+    case .install, .load, .bind:
+      guard consent else {
+        problem = .noConsent
+        return
+      }
+    default: break
+    }
+    busy = true
+    defer { busy = false }
+    do {
+      try await installed.prepareRuntime(action, for: handoff)
+      if attempt == token { problem = nil }
+    } catch {
+      guard attempt == token else { return }
+      if error as? EnrollmentError == .uncertain {
+        close(.stopped)
+        problem = .runtimeUnknown
+      } else {
+        problem = .runtimeReview
+      }
+    }
+  }
+
   public var registered: Bool { record != nil }
   public var savedBudget: DeviceBudget? { record?.budget }
   public var savedOrigin: String? { record?.origin }
@@ -365,8 +413,14 @@ public enum DeviceProblem: Equatable, Sendable {
     }
   }
 
-  public func pause() { handoff?.pause() }
-  public func drain() { handoff?.pause(drain: true) }
+  public func pause() { suspend(drain: false) }
+  public func drain() { suspend(drain: true) }
+
+  private func suspend(drain: Bool) {
+    // A blocked installer cannot acknowledge a pause on the same pipe.
+    // Retire the unpublished worker immediately and keep its outcome open.
+    if runtimeAction != nil { stop() } else { handoff?.pause(drain: drain) }
+  }
 
   /// Invoke locally while the foreground controller exists. No session
   /// refresh, automatic activation or re-enrollment runs from this timer.
@@ -374,9 +428,15 @@ public enum DeviceProblem: Equatable, Sendable {
     if let handoff, let token = attempt {
       handoff.check()
       if handoff.state == .stopped || !handoff.session.current
+        || installed?.operationCurrent == false
         || link?.current(receipt: handoff.session.receipt, attempt: token) != true
       {
-        fail(EnrollmentError.expired, token: token)
+        if busy && supportsRuntime && inventory == nil {
+          close(.stopped)
+          problem = .runtimeUnknown
+        } else {
+          fail(EnrollmentError.expired, token: token)
+        }
       }
     } else if let review, let token = attempt, !busy,
       Date().timeIntervalSince1970 * 1000 >= Double(review.expiresAtMS)
@@ -399,8 +459,10 @@ public enum DeviceProblem: Equatable, Sendable {
 
   public func stop() {
     let uncertain = awaitingReceipt
+    let pending = runtimeAction != nil
     close(.stopped)
     if uncertain { problem = .unknown }
+    if pending { problem = .runtimeUnknown }
   }
 
   private func close(_ reason: DeviceWithdrawal) {

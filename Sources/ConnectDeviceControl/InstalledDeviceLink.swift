@@ -10,8 +10,8 @@ package enum InstalledInventoryStatus: Equatable, Sendable {
   case expired, refused, uncertain
 }
 
-/// One foreground commissioning attempt, never a serving backend. The
-/// independently approved device key stays in the signed device app.
+/// One foreground commissioning attempt. An optional reviewed host can
+/// prepare its own worker. The permanent key stays in the device app.
 @MainActor @Observable final class InstalledDeviceLink: DeviceLink {
   typealias Open = @Sendable (@escaping @Sendable () -> Void) async throws -> InstalledControl
   typealias Reporter =
@@ -39,6 +39,11 @@ package enum InstalledInventoryStatus: Equatable, Sendable {
     var sending: Task<Void, Never>?
     var pausing: Task<Void, Never>?
     var pauseIntent: Bool?
+    var checking = false
+    var inventorySHA256: String?
+    var identity: Data?
+    var availability: Task<Void, Never>?
+    var candidate: RuntimePlan?
 
     init(id: UUID, binding: DeviceBinding, fingerprint: String) {
       self.id = id
@@ -50,6 +55,11 @@ package enum InstalledInventoryStatus: Equatable, Sendable {
   private let channel: InstalledChannel
   private let open: Open
   private let reporter: Reporter
+  let runtime: (any RuntimeReview)?
+  private(set) var operation: RuntimeAction?
+  private(set) var plan: RuntimePlan?
+  private(set) var step = RuntimeStep.inactive
+  private(set) var residentBytes: Int64?
   nonisolated private let authority: InstalledAuthority
   @ObservationIgnored private var live: Attempt?
   // A canceled HTTPS request may still unwind after the UI has stopped.
@@ -58,7 +68,8 @@ package enum InstalledInventoryStatus: Equatable, Sendable {
   private var inventoryStatus: InstalledInventoryStatus = .local
   var delivery: InstalledInventoryStatus {
     if case .acknowledged = inventoryStatus {
-      guard let active = live, active.receipt?.current == true, authority.authorized(active.ticket)
+      guard let active = live, let session = active.session, active.receipt?.current == true,
+        current(receipt: session.receipt, attempt: active.id)
       else { return .expired }
     }
     return inventoryStatus
@@ -66,7 +77,7 @@ package enum InstalledInventoryStatus: Equatable, Sendable {
 
   convenience init(site: InstalledSite) {
     self.init(
-      channel: site.channel,
+      channel: site.channel, runtime: site.runtime,
       open: { closed in
         let pipe = try await WorkerPipe.launch(
           version: site.workerVersion, treeSHA256: site.workerTreeSHA256, teamID: site.teamID,
@@ -83,10 +94,12 @@ package enum InstalledInventoryStatus: Equatable, Sendable {
   }
 
   init(
-    channel: InstalledChannel, open: @escaping Open, reporter: @escaping Reporter,
+    channel: InstalledChannel, runtime: (any RuntimeReview)? = nil,
+    open: @escaping Open, reporter: @escaping Reporter,
     authority: InstalledAuthority = InstalledAuthority()
   ) {
     self.channel = channel
+    self.runtime = runtime
     self.open = open
     self.reporter = reporter
     self.authority = authority
@@ -122,7 +135,7 @@ package enum InstalledInventoryStatus: Equatable, Sendable {
       }
       active.wire = wire
       try require(active)
-      try await wire.greet()
+      try await wire.greet(runtime: runtime != nil)
       try require(active)
       let point = try await wire.prepare(channel, binding: binding, fingerprint: fingerprint)
       try require(active)
@@ -183,7 +196,7 @@ package enum InstalledInventoryStatus: Equatable, Sendable {
       active.requestHash = nil
       try await wire.install(bytes, digest: session.channelSHA256)
       try require(active)
-      try await wire.accept(session)
+      try await wire.accept(session, runtime: runtime != nil)
       try require(active)
       try authority.accept(session, attempt: attempt, ticket: active.ticket, worker: wire)
       active.step = .accepted
@@ -205,6 +218,13 @@ package enum InstalledInventoryStatus: Equatable, Sendable {
     }
   }
 
+  var operationCurrent: Bool {
+    guard let operation else { return true }
+    guard let active = live, let session = active.session, let candidate = active.candidate
+    else { return false }
+    return runtime?.current(candidate, action: operation, session: session) == true
+  }
+
   private func refresh(_ ticket: UUID) async -> Bool {
     guard let active = live, active.ticket == ticket, let wire = active.wire,
       let session = active.session
@@ -213,7 +233,13 @@ package enum InstalledInventoryStatus: Equatable, Sendable {
       guard current(receipt: session.receipt, attempt: active.id) else {
         throw EnrollmentError.stale
       }
-      try await wire.check()
+      if operation != nil {
+        guard operationCurrent else { throw EnrollmentError.stale }
+        return true
+      }
+      active.checking = true
+      defer { active.checking = false }
+      try await wire.check(runtime: runtime != nil)
       try require(active)
       guard authority.refresh(ticket) else { throw EnrollmentError.stale }
       if active.receipt?.current == false && active.sending == nil {
@@ -232,7 +258,13 @@ package enum InstalledInventoryStatus: Equatable, Sendable {
   }
 
   func signals(identity: Data, attempt: UUID) -> DeviceSignals {
-    DeviceSignals(personalContention: nil, authorityCurrent: false, reconciled: false)
+    guard let active = live, active.id == attempt, let runtime, let plan, step == .bound,
+      active.identity == identity, authority.authorized(active.ticket), operation == nil,
+      active.pausing == nil, active.pauseIntent == nil
+    else {
+      return DeviceSignals(personalContention: nil, authorityCurrent: false, reconciled: false)
+    }
+    return runtime.signals(plan: plan, identity: identity)
   }
 
   func install(_ handoff: DeviceHandoff, inventory: ReportBundle) throws {
@@ -259,7 +291,7 @@ package enum InstalledInventoryStatus: Equatable, Sendable {
   func publish(_ sample: ReportBundle, manualResume: Bool, attempt: UUID) throws {
     guard let active = live, active.id == attempt else { throw EnrollmentError.stale }
     do {
-      guard !manualResume else { throw EnrollmentError.denied }
+      guard active.identity == nil, !manualResume else { throw EnrollmentError.denied }
       try enqueue(sample, for: active)
     } catch {
       retire(active.ticket)
@@ -272,7 +304,7 @@ package enum InstalledInventoryStatus: Equatable, Sendable {
   private func enqueue(_ report: ReportBundle, for active: Attempt) throws {
     try require(active)
     let ticket = active.ticket
-    guard authority.authorized(ticket), publication == nil, active.sending == nil,
+    guard operation == nil, authority.authorized(ticket), publication == nil, active.sending == nil,
       let session = active.session, let policy = active.policy,
       report.availability == nil, report.reason == .paused, report.sequence > active.sequence,
       report.resourcePolicy == policy.document,
@@ -311,6 +343,7 @@ package enum InstalledInventoryStatus: Equatable, Sendable {
           acknowledgement.current, acknowledgement.sequence == current.sequence
         else { throw EnrollmentError.uncertain }
         // A desired-state echo confers no authority and is never bound here.
+        current.inventorySHA256 = sha256(report.inventory)
         current.receipt = acknowledgement
         current.sending = nil
         self.inventoryStatus = .acknowledged(acknowledgement.sequence)
@@ -324,7 +357,12 @@ package enum InstalledInventoryStatus: Equatable, Sendable {
 
   func withdraw(_ reason: DeviceWithdrawal, attempt: UUID) {
     guard let active = live, active.id == attempt else { return }
-    guard reason == .paused || reason == .draining, active.sending == nil,
+    let closed =
+      active.session.map { session in
+        runtime?.withdraw(receipt: session.receipt, reason: reason) ?? true
+      } ?? true
+    guard closed, operation == nil, active.availability == nil,
+      reason == .paused || reason == .draining, active.sending == nil,
       let session = active.session, let wire = active.wire,
       current(receipt: session.receipt, attempt: attempt)
     else {
@@ -353,10 +391,164 @@ package enum InstalledInventoryStatus: Equatable, Sendable {
     }
   }
 
+  func proposal() -> ReviewedDeployment? {
+    guard step == .checked, operation == nil, let active = live, let policy = active.policy,
+      let runtime, let plan, let residentBytes, let acknowledgement = active.receipt,
+      acknowledgement.current, acknowledgement.hasDesiredDeployment,
+      authority.authorized(active.ticket),
+      let local = try? runtime.deployment(for: plan, policy: policy, residentBytes: residentBytes),
+      !local.operatorAutoResume, acknowledgement.matches(local),
+      let fields = try? CheckedJSON.object(local.identity),
+      fields["revision_sha256"] as? String == RuntimePlan.revisionSHA256
+    else { return nil }
+    return local
+  }
+
+  // No request can enable the worker. An independently approved release
+  // describes this exact local plan and must keep authorizing it on both
+  // sides of each bounded operation. Never replay a failed pipe operation.
+  func prepareRuntime(_ action: RuntimeAction, for handoff: DeviceHandoff) async throws {
+    guard let active = live, let runtime, let session = active.session, let policy = active.policy,
+      active.id == handoff.attempt, session.receipt == handoff.session.receipt,
+      session.policy.allowWorkWhenIdle, handoff.state == .paused, !handoff.deploymentBound,
+      active.identity == nil, let wire = active.wire, active.sending == nil,
+      active.pausing == nil, active.availability == nil, operation == nil, !active.checking,
+      authority.authorized(active.ticket)
+    else { throw EnrollmentError.unavailable }
+
+    let candidate: RuntimePlan
+    var deployment: ReviewedDeployment?
+    switch (step, action) {
+    case (.inactive, .preview):
+      guard let digest = active.inventorySHA256, active.receipt?.current == true
+      else { throw EnrollmentError.expired }
+      candidate = try runtime.plan(session: session, policy: policy, inventorySHA256: digest)
+      guard candidate.receiptSHA256 == sha256(session.receipt),
+        candidate.policySHA256 == policy.sha256,
+        candidate.inventorySHA256 == digest,
+        RuntimePlan.storageBytes <= session.policy.storageLimitBytes,
+        RuntimePlan.estimatedBytes <= session.policy.memoryLimitBytes
+      else { throw EnrollmentError.invalidPolicy }
+    case (.reviewed, .install(let digest)), (.installed, .load(let digest)):
+      guard let plan, plan.digest == digest else { throw EnrollmentError.noConsent }
+      candidate = plan
+    case (.loaded, .doctor), (.checked, .doctor):
+      guard let plan else { throw EnrollmentError.stale }
+      candidate = plan
+    case (.checked, .bind(let digest)):
+      guard let plan, let local = proposal(), sha256(local.identity) == digest
+      else { throw EnrollmentError.invalidPolicy }
+      deployment = local
+      candidate = plan
+    default: throw EnrollmentError.denied
+    }
+
+    try require(active)
+    guard runtime.current(candidate, action: action, session: session),
+      authority.begin(active.ticket, action: action)
+    else { throw EnrollmentError.denied }
+    active.candidate = candidate
+    operation = action
+    do {
+      let result = try await perform(action, wire: wire, plan: candidate, session: session)
+      try require(active)
+      try await wire.check(runtime: true)
+      try require(active)
+      guard operation == action, authority.finish(active.ticket),
+        runtime.current(candidate, action: action, session: session), handoff.state == .paused,
+        !handoff.deploymentBound
+      else { throw EnrollmentError.stale }
+      active.candidate = nil
+      operation = nil
+      plan = candidate
+      residentBytes = result.bytes
+      step = result.step
+      if let deployment {
+        guard active.receipt?.matches(deployment) == true else { throw EnrollmentError.stale }
+        active.identity = deployment.identity
+        try handoff.bind(deployment)
+        try require(active)
+      }
+    } catch {
+      retire(active.ticket)
+      throw EnrollmentError.uncertain
+    }
+  }
+
+  private func perform(
+    _ action: RuntimeAction, wire: InstalledControl, plan: RuntimePlan, session: DeviceSession
+  ) async throws -> (step: RuntimeStep, bytes: Int64?) {
+    switch action {
+    case .preview:
+      guard try await plan.matches(wire.preview()) else { throw EnrollmentError.invalidPolicy }
+      return (.reviewed, nil)
+    case .install:
+      try await wire.apply(planSHA256: plan.digest)
+      return (.installed, nil)
+    case .load:
+      try await wire.load(planSHA256: plan.digest)
+      return (.loaded, nil)
+    case .doctor:
+      let bytes = try await wire.doctor(bound: false)
+      guard (1...session.policy.memoryLimitBytes).contains(bytes),
+        residentBytes == nil || residentBytes == bytes
+      else { throw EnrollmentError.invalidPolicy }
+      return (.checked, bytes)
+    case .bind:
+      try await wire.bind()
+      return (.bound, residentBytes)
+    }
+  }
+
+  // The pipe only requests a fresh report. Nothing on that pipe supplies
+  // authority. A queued or failed report must never revive a paused offer.
+  func offer(
+    _ report: ReportBundle, manualResume manual: Bool, attempt: UUID,
+    current canSend: @escaping @MainActor () -> Bool,
+    confirmed: @escaping @MainActor (Bool) -> Void
+  ) throws {
+    guard let active = live, active.id == attempt, let identity = active.identity, canSend(),
+      step == .bound, let runtime, let plan, let wire = active.wire,
+      let policy = active.policy, active.availability == nil, active.sending == nil,
+      active.pausing == nil, active.pauseIntent == nil, report.reason == .idle,
+      report.availability != nil, report.resourcePolicy == policy.document,
+      report.sequence > active.sequence, authority.authorized(active.ticket),
+      runtime.publish(report, plan: plan, identity: identity, manual: manual)
+    else { throw EnrollmentError.denied }
+    active.sequence = report.sequence
+    let ticket = active.ticket
+    let sequence = report.sequence
+    active.availability = Task { @MainActor [weak self] in
+      guard let self, let current = self.live, current.ticket == ticket else { return }
+      do {
+        try self.require(current)
+        guard current.sequence == sequence, self.authority.authorized(ticket), canSend()
+        else { throw EnrollmentError.stale }
+        try await wire.report(resume: manual)
+        try self.require(current)
+        guard current.sequence == sequence, self.authority.authorized(ticket), canSend()
+        else { throw EnrollmentError.stale }
+        current.availability = nil
+        confirmed(true)
+      } catch {
+        self.retire(ticket)
+        confirmed(false)
+      }
+    }
+  }
+
   private func retire(_ ticket: UUID) {
     guard let active = live, active.ticket == ticket else { return }
     authority.revoke(ticket)
     live = nil
+    if let session = active.session {
+      _ = runtime?.withdraw(receipt: session.receipt, reason: .stopped)
+    }
+    operation = nil
+    step = .inactive
+    plan = nil
+    residentBytes = nil
+    active.availability?.cancel()
     active.sending?.cancel()
     active.pausing?.cancel()
     active.watch?.cancel()

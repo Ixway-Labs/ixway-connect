@@ -109,5 +109,12 @@ public struct DeviceSignals: Sendable {
   nonisolated func current(receipt: Data, attempt: UUID) -> Bool
   func signals(identity: Data, attempt: UUID) -> DeviceSignals
   func publish(_ sample: ReportBundle, manualResume: Bool, attempt: UUID) throws
+  /// Check local conditions immediately before sending and only confirm
+  /// the exact worker acknowledgement. Never queue or retry an offer.
+  func offer(
+    _ sample: ReportBundle, manualResume: Bool, attempt: UUID,
+    current: @escaping @MainActor () -> Bool,
+    confirmed: @escaping @MainActor (Bool) -> Void
+  ) throws
   func withdraw(_ reason: DeviceWithdrawal, attempt: UUID)
 }

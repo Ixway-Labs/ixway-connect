@@ -30,7 +30,7 @@ struct DeviceWindow: View {
                 )
                 .id("warning")
             }
-            if let delivery = model.inventoryDelivery {
+            if let delivery = model.inventoryDelivery, model.handoff?.deploymentBound != true {
               inventoryDelivery(delivery)
             }
             if let handoff = model.handoff {
@@ -136,7 +136,8 @@ struct DeviceWindow: View {
     switch model.handoff?.state {
     case .paused: return "Paired · Paused"
     case .waiting: return "Waiting for safe idle time"
-    case .offering: return "Idle offer sent"
+    case .confirming: return "Waiting for worker confirmation"
+    case .offering: return "Offering while idle"
     case .draining: return "Draining · No new work"
     case .stopped: return "Stopped"
     case nil: return "Pairing · Sharing is off"
@@ -303,7 +304,9 @@ struct DeviceWindow: View {
     switch delivery {
     case .local:
       Label(
-        "Enrollment and inventory only. This worker cannot run inference.",
+        model.supportsRuntime
+          ? "Enrollment alone cannot start work. Review the inventory first."
+          : "Enrollment and inventory only. This worker cannot run inference.",
         systemImage: "info.circle")
     case .pending:
       HStack {
@@ -314,7 +317,7 @@ struct DeviceWindow: View {
         .foregroundStyle(.secondary)
     case .acknowledged(let sequence):
       Label(
-        "Gateway confirmed inventory \(sequence). Inference remains disabled.",
+        "Gateway confirmed inventory \(sequence). No work is offered.",
         systemImage: "checkmark.circle")
     case .expired:
       Label(
@@ -357,13 +360,18 @@ struct DeviceWindow: View {
       if handoff.state == .paused {
         Text("Reports expire. Send an updated inventory when your operator is ready.")
         Button("Send fresh inventory") { model.sendFreshInventory() }
-          .disabled(model.inventoryDelivery == .pending)
+          .disabled(model.inventoryDelivery == .pending || model.busy)
+        if model.supportsRuntime && handoff.session.policy.allowWorkWhenIdle {
+          RuntimeControls(model: model).id(handoff.attempt)
+        }
       }
     } else if handoff.state == .draining {
       Text(
         "Existing work can finish. Verify outstanding attempts with your operator before resuming.")
     } else if !handoff.session.policy.allowWorkWhenIdle {
       Text("This policy allows inventory only. A new approval is required to offer work.")
+    } else if handoff.state == .confirming {
+      Text("The worker is checking this offer. You can pause or stop while you wait.")
     } else if handoff.state == .waiting || handoff.state == .offering {
       Text(handoff.reason.guidance)
     } else {

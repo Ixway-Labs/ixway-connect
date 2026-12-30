@@ -47,12 +47,17 @@ final class InstalledSwitch: @unchecked Sendable {
 actor InstalledChild {
   enum Behavior {
     case healthy, serving, wrongDigest, unavailable, lostStatus, wrongSignature, holdInstall
+    case runtime, holdApply, drift, badCapability, badPlan
   }
   private let mode: Behavior
   private let root: Data
   private var context = [String]()
   private var key = P256.Signing.PrivateKey()
   private var leaf: String?
+  private var deferred: String?
+  private var declined: String?
+  func delayNext(_ operation: String) { deferred = operation }
+  func denyNext(_ operation: String) { declined = operation }
   private var hold: CheckedContinuation<Void, Never>?
   var waiting: Bool { hold != nil }
   private(set) var operations = [String]()
@@ -83,12 +88,25 @@ actor InstalledChild {
 
   private func answer(_ operation: String, _ body: Data, _ timeout: Int) async throws -> Data {
     operations.append(operation)
+    if deferred == operation {
+      deferred = nil
+      await withCheckedContinuation { hold = $0 }
+    }
+    if declined == operation {
+      declined = nil
+      throw EnrollmentError.denied
+    }
     let fields = try CheckedJSON.object(body)
-    #expect(timeout == (["pause", "drain", "status"].contains(operation) ? 2_000 : 5_000))
+    let serving = [.runtime, .holdApply, .drift, .badCapability, .badPlan].contains(mode)
+    let timeouts = [
+      "pause": 2000, "drain": 2000, "status": 2000, "apply": 65_000,
+      "load": 35_000, "doctor": 18_000, "bind": 25_000, "resume": 2000, "sample": 2000,
+    ]
+    #expect(timeout == timeouts[operation, default: 5_000])
     switch operation {
     case "hello":
       #expect(fields.isEmpty)
-      return try encode(["enrollment": true, "runtime": mode == .serving, "version": 1])
+      return try encode(["enrollment": true, "runtime": mode == .serving || serving, "version": 1])
     case "prepare":
       #expect(fields.count == 8)
       #expect(fields["root"] as? String == root.base64url)
@@ -125,10 +143,30 @@ actor InstalledChild {
       #expect(value["scopes"] as? [String] == ["inventory:write", "desired:read"])
       #expect(value["channel_sha256"] as? String == leaf)
       receipt = try encode(value)
-      return try encode(["runtime": false, "current": mode != .unavailable])
+      return try encode([
+        "runtime": serving && mode != .badCapability, "current": mode != .unavailable,
+      ])
     case "status":
       #expect(fields.isEmpty)
-      return try encode(["runtime": false, "current": mode != .lostStatus])
+      return try encode(["runtime": serving && mode != .drift, "current": mode != .lostStatus])
+    case "preview" where serving:
+      #expect(fields.isEmpty)
+      return try encode([
+        "plan_sha256": String(repeating: mode == .badPlan ? "d" : "e", count: 64),
+        "storage_bytes": RuntimePlan.storageBytes,
+        "additional_free_bytes": RuntimePlan.additionalFreeBytes,
+      ])
+    case "apply" where serving, "load" where serving:
+      #expect(fields.count == 1)
+      #expect(fields["plan_sha256"] as? String == String(repeating: "e", count: 64))
+      if mode == .holdApply && operation == "apply" { await withCheckedContinuation { hold = $0 } }
+      return try encode(["phase": operation == "apply" ? "started" : "loaded"])
+    case "doctor" where serving:
+      #expect(fields.isEmpty)
+      return try encode(["phase": "loaded", "resident_bytes": 450_000_000])
+    case "bind" where serving, "sample" where serving, "resume" where serving:
+      #expect(fields.isEmpty)
+      return try encode([:])
     case "pause", "drain":
       #expect(fields.isEmpty)
       return try encode([:])
@@ -145,10 +183,12 @@ actor InstalledChild {
   let child: InstalledChild
   let link: InstalledDeviceLink
   let memory: MemoryVault
+  let readings = TestReadings()
 
   init(
     _ behavior: InstalledChild.Behavior = .healthy,
-    authority: InstalledAuthority = InstalledAuthority()
+    authority: InstalledAuthority = InstalledAuthority(),
+    runtime: (any RuntimeReview)? = nil
   ) throws {
     let issuer = InstalledFixtureIssuer()
     let trust = try DeviceTrust(
@@ -162,7 +202,7 @@ actor InstalledChild {
     let memory = MemoryVault(gateway)
     let child = InstalledChild(root, mode: behavior)
     let link = InstalledDeviceLink(
-      channel: channel, open: { await child.connect($0) },
+      channel: channel, runtime: runtime, open: { await child.connect($0) },
       reporter: { session, policy, current in
         guard current(), let key = await memory.signer else { throw EnrollmentError.stale }
         return try ObservationExchange(
@@ -174,11 +214,12 @@ actor InstalledChild {
     self.link = link
     device = DeviceController(
       trust: trust, link: link, vault: InstalledVault(memory: memory),
-      readings: TestReadings().input())
+      readings: readings.input())
   }
 
   func start() async {
-    let limits = DeviceBudget()
+    var limits = DeviceBudget()
+    limits.idleAllowed = device.supportsRuntime
     device.inspect(limits)
     await device.prepare(limits, consent: true)
   }

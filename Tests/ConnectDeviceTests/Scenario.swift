@@ -225,6 +225,16 @@ private final class Current: @unchecked Sendable {
     sequence.append(sample.sequence)
   }
 
+  func offer(
+    _ sample: ReportBundle, manualResume: Bool, attempt: UUID,
+    current: @escaping @MainActor () -> Bool,
+    confirmed: @escaping @MainActor (Bool) -> Void
+  ) throws {
+    guard current() else { throw EnrollmentError.unavailable }
+    try publish(sample, manualResume: manualResume, attempt: attempt)
+    confirmed(current())
+  }
+
   func withdraw(_ reason: DeviceWithdrawal, attempt: UUID) {
     withdrawals.append(reason)
     if [.stopped, .revoked, .expired].contains(reason) { watcher.set(nil) }

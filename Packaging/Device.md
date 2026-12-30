@@ -4,9 +4,10 @@
 Anyone who controls the machine running a turn could see that turn's input.
 The standalone source build offers an offline preview. Pairing needs a
 separately verified, signed device app with an approved gateway and worker
-adapter. A configured build can pair and submit inventory only. It cannot
-offer inference, bind a deployment or start an engine. There is no supported
-installer or qualified worker yet.
+adapter. The enrollment profile permits pairing and inventory only.
+Optional runtime controls require a separate reviewed profile in both the
+app and worker. Neither profile ships with this source build. There is no
+supported installer or qualified worker yet.
 
 ## Decide what to share
 
@@ -21,9 +22,9 @@ It cannot control or display the state of a separately running device app.
    memory reserve for your Mac, the engine limit after that reserve, the
    storage ceiling and the space to keep free. One MiB is 1,048,576 bytes.
    Limits are advisory for an attached runtime. The app requests one shared
-   slot and never installs an engine or downloads a model.
+   slot. Preview and enrollment never install an engine or download a model.
 3. To preview an idle policy, select a daily UTC window. This does not
-   enable inference in this build. The start hour is included
+   enable inference. The start hour is included
    and the end hour is excluded. Your Mac must be awake, on AC power, idle
    for at least ten minutes and free of personal work, pressure and thermal
    warnings. Missing required readings close admission. The app allows sleep.
@@ -60,6 +61,28 @@ It cannot control or display the state of a separately running device app.
    A desired deployment in a response gives no permission to run it. This
    worker stays paused even after a successful review.
 
+## Optional runtime review
+
+These controls appear only with a separately approved runtime profile and
+an idle policy. Use synthetic data throughout.
+
+1. After inventory confirmation, choose **Preview the runtime plan**. Check
+   the fingerprint, license terms, local files, destination, loopback port,
+   memory estimate and required storage. Compare them with the reviewed
+   deployment. The worker checks its own plan independently. The app cannot
+   supply an executable, download URL or alternate destination.
+2. If you agree to all five choices, **Install and start this copy** starts a
+   dedicated Ollama instance from verified local files. **Load this model
+   into memory** needs a separate decision. **Check runtime health** reads
+   measured usage. None of these operations permits a turn.
+3. Ask the operator to review the exact deployment. Send fresh inventory
+   after the review if the prior receipt expired. Check the returned identity
+   before choosing **Connect this deployment**. The worker stays paused.
+4. **Offer when idle** requests one manual resume after the next eligible
+   idle reading. Wait for confirmation. Permission, local conditions and
+   outstanding work are checked again on the worker. No report or response
+   grants exclusive custody of an engine.
+
 ## Pause, withdraw and recover
 
 - **Pause** (Shift–Command–P) closes new admissions. **Drain** refuses new
@@ -68,6 +91,9 @@ It cannot control or display the state of a separately running device app.
   arrived, check with your operator before requesting another session.
   The app never resends an uncertain report. If the report was refused,
   check gateway access and your enrollment before reconnecting.
+- During installation, loading or binding, **Pause**, **Drain** and **Stop**
+  withdraw the session. Inspect the installation and process state before
+  continuing. Loss of a reply leaves the outcome unknown.
 - **Stop** (Escape), closing the window or quitting withdraws this session.
   Stop cannot prove a running attempt ended. Check uncertain attempts with
   the operator by attempt ID. Preserve the worker journal and outstanding
@@ -110,18 +136,23 @@ or the worker. Keep signing keys and deployment-specific profiles outside
 the source tree.
 
 The device app verifies its signing identity and the complete protected
-worker installation before launch. The private pipe accepts the enrollment
-protocol only. The gateway authenticates both keys and both approvals before
+worker installation before launch. The enrollment profile rejects runtime
+capabilities. The gateway authenticates both keys and both approvals before
 issuing a certificate. The device app verifies the certificate, checks the
 worker's installation receipt and accepts only the matching device session.
 The worker receives no personal credentials, owner account or inventory.
 The app sends inventory directly to the approved gateway over HTTPS.
 
-The app checks the worker every two seconds. A closed connection, an expired
-receipt or six seconds without a current status closes local authority.
-Local status alone cannot detect a remote revocation. The gateway checks
-authority on each inventory exchange. A refusal closes the session. No
-operator approval, inventory response or local status can launch a runtime.
+Runtime builds additionally provide an independently reviewed local
+`RuntimeReview` and a matching worker decision source. Both must keep
+authorizing the same session, policy and plan. The app checks the worker
+every two seconds. Six seconds without current status closes authority.
+A bounded operation before binding has its own deadline on the same pipe.
+Publication stays closed until a fresh status check succeeds. A closed
+connection or expired session always ends local authority. Local status
+alone cannot detect a remote revocation. The gateway checks authority on
+each inventory exchange. A refusal closes the session. Operator approval,
+inventory and local status alone cannot launch a runtime.
 
 Run `Packaging/test-swift.sh --filter ConnectDeviceTests` in an isolated test
 environment. The tests use synthetic measurements, ephemeral signing keys

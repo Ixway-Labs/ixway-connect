@@ -21,6 +21,8 @@ actor InstalledGateway: EnrollmentEndpoint {
   private var request: Document = [:]
   private var digest = ""
   private var generation = 0
+  private var approvedIdentity: Data?
+  func approve(_ identity: Data) { approvedIdentity = identity }
   private var accepted: Data?
   private var held: CheckedContinuation<Void, Never>?
   private(set) var requested = 0
@@ -159,11 +161,19 @@ actor InstalledGateway: EnrollmentEndpoint {
     if mode == .refuseReport { return (403, Data()) }
     let observed = try #require(integer(facts["observed_at_ms"]))
     let ttl = try #require(integer(facts["valid_for_ms"]))
+    var desired: Any = NSNull()
+    if let approvedIdentity {
+      desired =
+        [
+          "identity": try CheckedJSON.object(approvedIdentity),
+          "memory_required_bytes": RuntimePlan.estimatedBytes, "valid_until_ms": observed + ttl,
+        ] as Document
+    }
     return try (
       200,
       encode([
         "schema_version": 1, "request_sha256": mode == .wrongReceipt ? "" : digest,
-        "sequence": facts["sequence"] as Any, "expires_at_ms": observed + ttl, "desired": NSNull(),
+        "sequence": facts["sequence"] as Any, "expires_at_ms": observed + ttl, "desired": desired,
       ])
     )
   }

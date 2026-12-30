@@ -12,6 +12,7 @@ final class InstalledAuthority: @unchecked Sendable {
     let worker: InstalledControl
     var last: ContinuousClock.Instant
     var consent = false
+    var operationDeadline: ContinuousClock.Instant?
   }
 
   private let lock = NSLock()
@@ -45,7 +46,7 @@ final class InstalledAuthority: @unchecked Sendable {
 
   func refresh(_ ticket: UUID) -> Bool {
     access { snapshot in
-      guard snapshot.ticket == ticket else { return false }
+      guard snapshot.ticket == ticket, snapshot.operationDeadline == nil else { return false }
       snapshot.last = clock()
       return true
     }
@@ -60,7 +61,28 @@ final class InstalledAuthority: @unchecked Sendable {
   }
 
   func authorized(_ ticket: UUID) -> Bool {
-    access { $0.ticket == ticket && $0.consent }
+    access { $0.ticket == ticket && $0.consent && $0.operationDeadline == nil }
+  }
+
+  // The single serial pipe cannot answer status during a long install.
+  // Keep the enrollment alive only while unbound, prohibit publication
+  // and check the same worker again before leaving this state.
+  func begin(_ ticket: UUID, action: RuntimeAction) -> Bool {
+    access { snapshot in
+      guard snapshot.ticket == ticket, snapshot.consent, snapshot.operationDeadline == nil
+      else { return false }
+      snapshot.operationDeadline = clock() + action.limit
+      return true
+    }
+  }
+
+  func finish(_ ticket: UUID) -> Bool {
+    access { snapshot in
+      guard snapshot.ticket == ticket, snapshot.operationDeadline != nil else { return false }
+      snapshot.operationDeadline = nil
+      snapshot.last = clock()
+      return true
+    }
   }
 
   private func access(_ use: (inout Snapshot) -> Bool) -> Bool {
@@ -69,7 +91,7 @@ final class InstalledAuthority: @unchecked Sendable {
       guard var candidate = accepted else { return false }
       let now = clock()
       guard candidate.session.current, candidate.worker.isOpen(), now >= candidate.last,
-        now - candidate.last < .seconds(6)
+        now < (candidate.operationDeadline ?? (candidate.last + .seconds(6)))
       else {
         obsolete = candidate.worker
         accepted = nil

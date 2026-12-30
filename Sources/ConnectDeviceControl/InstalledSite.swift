@@ -10,12 +10,14 @@ package struct InstalledSite: Sendable {
   let workerVersion: StaticString
   let workerTreeSHA256: StaticString
   let teamID: StaticString
+  let runtime: (any RuntimeReview)?
 
   package init(
     origin: StaticString, installationID: StaticString,
     httpsRoot: StaticString, channelRoot: StaticString,
     server: StaticString, serverSHA256: StaticString, ip: StaticString, port: UInt16,
-    workerVersion: StaticString, workerTreeSHA256: StaticString, teamID: StaticString
+    workerVersion: StaticString, workerTreeSHA256: StaticString, teamID: StaticString,
+    runtime: (any RuntimeReview)? = nil
   ) throws {
     let site = String(describing: installationID)
     let team = String(describing: teamID)
@@ -42,6 +44,7 @@ package struct InstalledSite: Sendable {
     self.workerVersion = workerVersion
     self.workerTreeSHA256 = workerTreeSHA256
     self.teamID = teamID
+    self.runtime = runtime
   }
 
   @MainActor package func controller() -> DeviceController {
