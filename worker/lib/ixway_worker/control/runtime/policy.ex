@@ -2,6 +2,7 @@ defmodule IxwayWorker.Control.Runtime.Policy do
   @moduledoc false
 
   alias IxwayWorker.Attachment.{Plan, Recipe}
+  alias IxwayWorker.Control.Runtime.Host
   alias IxwayWorker.Transport.Wire
 
   @withdrawals ~w(paused draining active asleep on_battery outside_schedule pressure thermal contention)a
@@ -82,7 +83,8 @@ defmodule IxwayWorker.Control.Runtime.Policy do
          {:ok, %{sequence: n, sha256: sha} = head}
          when map_size(head) == 2 and is_integer(n) and n >= 0 <- cfg.checkpoint.(),
          true <- Recipe.digest?(sha) do
-      host.custody?(receipt, ctx.identity, ctx.owner_epoch, ctx.inventory_sha256, head) === true
+      Host.custody?(host, receipt, ctx.identity, ctx.owner_epoch, ctx.inventory_sha256, head) ===
+        true
     else
       _ -> false
     end

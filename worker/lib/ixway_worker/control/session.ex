@@ -1,7 +1,7 @@
 defmodule IxwayWorker.Control.Session do
   @moduledoc false
 
-  alias IxwayWorker.Control.Identity
+  alias IxwayWorker.Control.{Identity, Runtime}
   alias IxwayWorker.Transport.Wire
 
   @derive {Inspect, only: []}
@@ -23,7 +23,10 @@ defmodule IxwayWorker.Control.Session do
   # Set only by the authenticated release's composition root. Never take
   # the module, command names or callbacks from an incoming frame.
   @spec new() :: t()
-  def new, do: %__MODULE__{deadline: mono() + 300_000}
+  def new do
+    backend = if Runtime.Host.configured?(Runtime.Release.source()), do: Runtime, else: Identity
+    %__MODULE__{deadline: mono() + 300_000, backend: backend}
+  end
 
   @spec open?(t()) :: boolean()
   def open?(state) do

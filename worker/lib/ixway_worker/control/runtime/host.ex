@@ -8,6 +8,8 @@ defmodule IxwayWorker.Control.Runtime.Host do
   action but cannot supply approval, provisioning or execution evidence.
   """
 
+  alias IxwayWorker.Control.Runtime.Decision
+
   @type refusal :: {:error, atom()}
   @type action :: :preview | :apply | :load | :bind | :resume | :sample
 
@@ -44,4 +46,35 @@ defmodule IxwayWorker.Control.Runtime.Host do
               inventory_sha256 :: String.t(),
               IxwayWorker.Journal.checkpoint()
             ) :: boolean()
+
+  @doc false
+  def configured?(module) do
+    is_atom(module) and not is_nil(module) and Code.ensure_loaded?(module) and
+      function_exported?(module, :profile, 0) and function_exported?(module, :read, 1) and
+      function_exported?(module, :publish, 2)
+  end
+
+  @doc false
+  def for_release(nil), do: {:ok, IxwayWorker.Control.Runtime.Disabled}
+
+  def for_release(module) do
+    if configured?(module), do: Decision.open(module), else: {:error, :refused}
+  end
+
+  @doc false
+  def provision(%Decision{} = host), do: Decision.provision(host)
+  def provision(module), do: module.provision()
+
+  @doc false
+  def review(%Decision{} = host, receipt, action, ctx),
+    do: Decision.review(host, receipt, action, ctx)
+
+  def review(module, receipt, action, ctx), do: module.review(receipt, action, ctx)
+
+  @doc false
+  def custody?(%Decision{} = host, receipt, identity, epoch, inventory, head),
+    do: Decision.custody?(host, receipt, identity, epoch, inventory, head)
+
+  def custody?(module, receipt, identity, epoch, inventory, head),
+    do: module.custody?(receipt, identity, epoch, inventory, head)
 end

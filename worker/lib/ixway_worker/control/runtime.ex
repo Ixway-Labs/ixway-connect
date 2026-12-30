@@ -2,23 +2,24 @@ defmodule IxwayWorker.Control.Runtime do
   @moduledoc """
   Opt-in control backend for a single locally supervised worker.
 
-  A release must supply an independent trusted host. This build has none.
+  The default release supplies no trusted local source and stays disabled.
   One stable session owner serializes actions. The pipe reader must end
   this owner or call stop/1 on EOF even if an action is blocked.
   """
 
-  alias IxwayWorker.Control.Runtime.{Disabled, Policy}
+  alias IxwayWorker.Control.Runtime.{Decision, Host, Policy, Release}
   alias IxwayWorker.Controller
   alias IxwayWorker.Controller.Admission
 
-  @host Disabled
   @refused {:error, :refused}
   @derive {Inspect, only: []}
   defstruct [:owner, :table, :worker, :host, :cfg]
   @opaque t :: %__MODULE__{}
 
   @spec start(keyword()) :: {:ok, t()} | Controller.error()
-  def start(channel), do: open(channel, @host)
+  def start(channel) do
+    with {:ok, host} <- Host.for_release(Release.source()), do: open(channel, host)
+  end
 
   if Mix.env() == :test do
     @doc false
@@ -28,7 +29,7 @@ defmodule IxwayWorker.Control.Runtime do
   # Compare, never merge. All values used to start the worker come from
   # the independent host, including the destination and pinned trust root.
   defp open(channel, host) do
-    with {:ok, opts} <- host.provision(),
+    with {:ok, opts} <- Host.provision(host),
          true <- Keyword.keyword?(opts) and length(opts) == map_size(Map.new(opts)),
          cfg = Map.new(opts),
          true <- Policy.site?(cfg.channel, channel),
@@ -45,9 +46,18 @@ defmodule IxwayWorker.Control.Runtime do
   defp start_owner(cfg, host) do
     # Protected state disappears with the owner. Controller and admission
     # callbacks read it directly, never by waiting on the control mailbox.
+    table = :ets.new(__MODULE__, [:protected])
+
+    cfg =
+      if is_struct(host, Decision) do
+        %{cfg | check: fn -> Decision.capacity(host, :ets.lookup_element(table, :context, 2)) end}
+      else
+        cfg
+      end
+
     h = %__MODULE__{
       owner: self(),
-      table: :ets.new(__MODULE__, [:protected]),
+      table: table,
       host: host,
       cfg: cfg
     }
@@ -274,7 +284,7 @@ defmodule IxwayWorker.Control.Runtime do
   end
 
   defp review(h, receipt, action, ctx) do
-    with {:ok, _} = decision <- h.host.review(receipt, action, ctx),
+    with {:ok, _} = decision <- Host.review(h.host, receipt, action, ctx),
          true <- current?(h, receipt) do
       decision
     else

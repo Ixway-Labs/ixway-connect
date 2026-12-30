@@ -23,6 +23,39 @@ needs fresh proof. Retirement never resolves an execution hold.
 Run `Packaging/test-stage.sh ACCESS WORKER` with Python 3 to check this
 contract on unsigned development components.
 
+## Supplying independent authority in an approved build
+
+`IxwayWorker.Control.Runtime.Release.source/0` returns `nil` in this source tree.
+An approved build can compile in a single local module implementing
+`IxwayWorker.Control.Runtime.Source` by changing this literal before review
+and signing. Do not resolve it from an environment variable, application
+setting or parent request. The version 1 control frames stay unchanged.
+Pin the expected capability to the approved build. A true `runtime` flag
+only identifies the backend. It confers no permission to serve.
+
+The module must provide three bounded, local functions.
+
+* `profile/0` pins the consenting owner's digest, channel, journal and
+  Attachment paths, helper digest and port. The parent must propose exactly
+  the same channel. Changes require a new session.
+* `read/1` returns a protected observation bound to the profile digest.
+  Preserve its original local monotonic and wall times. The maximum lifetime
+  is five seconds and both clocks must leave over 100 ms at the time of
+  reading. Each decision has a 100 ms deadline. Each profile and observation
+  is limited to 65,536 bytes in Erlang external term format.
+* `publish/2` durably advances an independent witness only from the exact
+  predecessor to the next sequence and digest. The serial writer requires
+  matching acknowledgement and independent readback. Refresh custody and
+  drain evidence for the new checkpoint before relying on them.
+
+See `Control.Runtime.Records` for the exact record shapes. Keep owner
+consent, committed enrollment, plan approval, measured deployment, capacity,
+activation, task permission, physical custody and terminal proof independent.
+The host recomputes the plan and checks its full approval list. Task permission
+is limited to a matching synthetic assignment with zero paid budget. Neither
+a successful provider reply nor a parent command proves physical termination.
+If any required evidence is unavailable, keep sharing disabled.
+
 ## One physical owner
 
 Provision one private directory for the Mac with `IxwayWorker.Journal.initialize/1` at first enrollment. Persist an independent durable witness of the resulting checkpoint. Keep the same directory across restarts, sessions, credentials, aliases, upgrades and rollback. Never bootstrap over lost state. A missing witness, diverging head or unresolved writer marker requires offline recovery.

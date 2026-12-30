@@ -1,0 +1,521 @@
+Code.require_file("journal_helper.exs", __DIR__)
+
+defmodule IxwayWorker.Control.HostTest do
+  use ExUnit.Case, async: false
+
+  alias IxwayWorker.{Journal, JournalFixture}
+  alias IxwayWorker.Attachment.{Plan, Recipe}
+  alias IxwayWorker.Control.{Identity, Runtime, Session}
+  alias IxwayWorker.Control.Runtime.{Decision, Host, Input, Policy, Release}
+  alias IxwayWorker.Transport.Wire
+  alias Tether.Authority
+
+  @pin Recipe.pins()
+  @device "22222222-2222-4222-8222-222222222222"
+  @installation "11111111-1111-4111-8111-111111111111"
+  @inventory String.duplicate("1", 64)
+  @owner String.duplicate("2", 64)
+  @other String.duplicate("3", 64)
+  @denied {:error, :refused}
+  @unauthorized {:error, :not_authorized}
+
+  # Independent synthetic decisions for this process only. No file,
+  # endpoint, machine reading or production source can select this fixture.
+  defmodule Local do
+    @behaviour IxwayWorker.Control.Runtime.Source
+    def get(key), do: Agent.get(__MODULE__, &Map.get(&1, key))
+    def put(key, value), do: Agent.update(__MODULE__, &Map.put(&1, key, value))
+    def change(key, fields), do: put(key, update_in(get(key).value, &Map.merge(&1, fields)))
+
+    @impl true
+    def profile, do: {:ok, get(:profile)}
+
+    @impl true
+    def read(key) do
+      case get(key) do
+        nil ->
+          {:error, :unavailable}
+
+        {:blocked, pid} ->
+          send(pid, {:waiting, self()})
+          Process.sleep(:infinity)
+
+        :unavailable ->
+          raise "unavailable"
+
+        record ->
+          {:ok, record}
+      end
+    end
+
+    @impl true
+    def publish(previous, next) do
+      Agent.get_and_update(__MODULE__, fn state ->
+        cond do
+          state.checkpoint.value != previous -> {{:error, :conflict}, state}
+          state.mode == :lost -> {{:error, :timeout}, state}
+          state.mode == :uncommitted -> {{:ok, next}, state}
+          true -> {{:ok, next}, put_in(state.checkpoint.value, next)}
+        end
+      end)
+    end
+  end
+
+  setup do
+    fixture = JournalFixture.fixture()
+    {:ok, head} = Journal.inspect_head(fixture.directory)
+    ca = Authority.new("temporary", days: 1)
+    profile = profile(fixture.directory, ca)
+
+    id =
+      fixture.assignment["identity"]
+      |> put_in(["fence", "installation_id"], @installation)
+      |> put_in(["fence", "device_id"], @device)
+      |> Map.put("resource_id", "mac-" <> @device)
+      |> Map.put("revision_sha256", @pin.revision_sha256)
+
+    receipt = %{
+      "schema_version" => 1,
+      "channel_sha256" => @other,
+      "public_key_sha256" => id["public_key_sha256"],
+      "expires_at_ms" => now() + 60_000,
+      "scopes" => ~w(inventory:write desired:read),
+      "fence" => %{
+        id["fence"]
+        | "runtime_id" => nil,
+          "runtime_boot_id" => nil,
+          "desired_generation" => 0
+      }
+    }
+
+    task = %{
+      fixture.assignment
+      | "identity" => id,
+        "deadline_ms" => now() + 12_000,
+        "max_request_bytes" => 512,
+        "max_response_bytes" => 32_768,
+        "max_output_tokens" => 16
+    }
+
+    {:ok, digest} = Wire.digest(task)
+    template = id |> put_in(["fence", "runtime_boot_id"], nil) |> Map.put("evidence_sha256", nil)
+    plan = %{identity: template, owner_epoch: 1, inventory_sha256: @inventory}
+    preview = Plan.describe(Map.merge(profile.runtime, plan))
+
+    binding = %{
+      identity: id,
+      owner_epoch: 1,
+      inventory_sha256: @inventory,
+      plan_sha256: preview.sha256
+    }
+
+    wall = now()
+
+    stamp = %{
+      observed_at_ms: wall,
+      observed_mono_ms: mono(),
+      valid_for_ms: 5000,
+      profile_sha256: Input.digest(profile)
+    }
+
+    records = %{
+      owner: %{consent: true, owner_sha256: @owner, automatic_resume: true},
+      session: receipt,
+      plan: Map.put(plan, :receipt, receipt),
+      approval: %{receipt: receipt, plan_sha256: preview.sha256, approvals: preview.approvals},
+      capacity: %{
+        inventory_sha256: @inventory,
+        reason: :idle,
+        normal_pressure: true,
+        memory_limit_bytes: 2_000_000_000,
+        storage_limit_bytes: 2_000_000_000,
+        disk_free_bytes: 2_000_000_000
+      },
+      deployment:
+        Map.merge(binding, %{
+          resident_bytes: 1000,
+          operator_resume: true,
+          authorized: true,
+          posture: :approved,
+          context_tokens: 2048
+        }),
+      custody: Map.merge(binding, %{receipt: receipt, checkpoint: head, exclusive_engine: true}),
+      checkpoint: head,
+      drain: %{resource_id: id["resource_id"], checkpoint: head, drained: true},
+      activation: %{mode: :manual, report: report(id, wall)}
+    }
+
+    records =
+      Map.put(records, {:task, digest}, %{
+        assignment_sha256: digest,
+        attempt_id: task["attempt_id"],
+        plan_sha256: preview.sha256,
+        authorized: true,
+        model: @pin.model,
+        workload: "synthetic_chat",
+        context_tokens: 2048,
+        data_class: :synthetic,
+        task_floor: 100,
+        max_cost_micros: 0
+      })
+
+    records = Map.new(records, fn {key, value} -> {key, Map.put(stamp, :value, value)} end)
+
+    Process.register(
+      start_supervised!({Agent, fn -> Map.merge(records, %{profile: profile, mode: :ok}) end}),
+      Local
+    )
+
+    {:ok, host} = Host.for_release(Local)
+    {:ok, opts} = Host.provision(host)
+
+    ctx = %{
+      phase: :bound,
+      template: template,
+      plan_sha256: preview.sha256,
+      approvals: preview.approvals,
+      owner_epoch: 1,
+      inventory_sha256: @inventory,
+      identity: id,
+      runtime_boot_id: id["fence"]["runtime_boot_id"],
+      resident_bytes: 1000
+    }
+
+    %{
+      profile: profile,
+      receipt: receipt,
+      head: head,
+      task: task,
+      digest: digest,
+      ctx: ctx,
+      id: id,
+      host: host,
+      cfg: Map.new(opts),
+      ca: ca,
+      stamp: stamp,
+      binding: binding
+    }
+  end
+
+  defp profile(dir, ca) do
+    parent = Path.dirname(dir)
+
+    site = [
+      host: {127, 0, 0, 1},
+      port: 1,
+      server: "fixture",
+      server_sha256: @other,
+      root: ca.certificate,
+      installation_id: @installation,
+      device_id: @device,
+      public_key_sha256: String.duplicate("a", 64)
+    ]
+
+    runtime = %{
+      stage: Path.join(parent, "source"),
+      directory: Path.join(parent, "owned"),
+      helper: Path.join(parent, "ixway-connect-attachment"),
+      helper_sha256: @other,
+      port: 15_009
+    }
+
+    %{channel: site, journal_dir: dir, owner_sha256: @owner, runtime: runtime}
+  end
+
+  defp report(id, wall) do
+    %{
+      "schema_version" => 2,
+      "identity" => id,
+      "sequence" => 1,
+      "reason" => "idle",
+      "available" => true,
+      "observed_at_ms" => wall,
+      "valid_for_ms" => 4000,
+      "owner_resume" => true,
+      "operator_resume" => true
+    }
+  end
+
+  defp mono, do: System.monotonic_time(:millisecond)
+  defp now, do: System.system_time(:millisecond)
+
+  test "only the release can select a source", c do
+    assert Release.source() == nil
+    assert Session.new().backend == Identity
+    assert Runtime.start(source: Local) == {:error, :disabled}
+    assert {:ok, _, s} = Session.handle(Session.new(), "hello", %{})
+    assert Session.handle(s, "prepare", %{"source" => "anything"}) == :error
+    assert Host.for_release(Identity) == @denied
+    assert @denied == Runtime.start_for_test([source: Local] ++ c.profile.channel, c.host)
+    assert @denied == Runtime.start_for_test(Keyword.put(c.profile.channel, :port, 2), c.host)
+    assert DynamicSupervisor.which_children(IxwayWorker.Supervisor) == []
+    refute inspect(c.host) =~ c.profile.journal_dir
+  end
+
+  test "profile and consent have strict scopes", c do
+    for invalid <- [
+          Map.put(c.profile, :callback, Local),
+          %{c.profile | channel: Keyword.put(c.profile.channel, :server, "invalid..site")},
+          %{c.profile | channel: c.profile.channel ++ [port: 1]},
+          %{c.profile | runtime: %{c.profile.runtime | port: 11_434}},
+          %{c.profile | runtime: %{c.profile.runtime | directory: c.profile.journal_dir}},
+          %{c.profile | runtime: %{c.profile.runtime | stage: "relative"}},
+          %{c.profile | owner_sha256: @other}
+        ] do
+      Local.put(:profile, invalid)
+      assert Host.for_release(Local) == @denied
+    end
+
+    Local.put(:profile, c.profile)
+    Local.change(:owner, %{consent: false})
+    assert Host.for_release(Local) == @denied
+    refute c.cfg.consent?.()
+  end
+
+  test "an exact plan never supplies the independent approvals or measured deployment", c do
+    ready = %{phase: :active}
+    assert {:ok, options} = Host.review(c.host, c.receipt, :preview, ready)
+    assert Plan.describe(Map.new(options)).sha256 == c.ctx.plan_sha256
+    previewed = %{c.ctx | phase: :previewed}
+    assert {:ok, decision} = Host.review(c.host, c.receipt, :apply, previewed)
+    assert Policy.approved?(previewed, :apply, decision)
+    assert {:ok, load} = Host.review(c.host, c.receipt, :load, %{c.ctx | phase: :started})
+    assert Policy.approved?(previewed, :load, load)
+    loaded = %{c.ctx | phase: :loaded}
+    assert {:ok, binding} = Host.review(c.host, c.receipt, :bind, loaded)
+    assert binding == c.binding
+    assert @denied == Host.review(c.host, c.receipt, :bind, %{loaded | runtime_boot_id: "other"})
+    assert @denied == Host.review(c.host, c.receipt, :bind, %{loaded | resident_bytes: 999})
+    Local.change(:approval, %{approvals: []})
+    assert @denied == Host.review(c.host, c.receipt, :apply, previewed)
+    assert @denied == Decision.capacity(c.host, previewed)
+    assert {:ok, _} = Decision.capacity(c.host, ready)
+    Local.put(:plan, nil)
+    assert @denied == Host.review(c.host, c.receipt, :preview, ready)
+  end
+
+  test "task admission requires the exact assignment, owner and independent witness", c do
+    assert :ok == c.cfg.current.(c.id, 1)
+    assert :ok == c.cfg.authorize.(c.task)
+    assert c.cfg.drained?.()
+    assert Host.custody?(c.host, c.receipt, c.id, 1, @inventory, c.head)
+    assert Policy.witnessed?(c.host, c.cfg, c.receipt, c.ctx)
+
+    refute Host.custody?(c.host, c.receipt, c.id, 1, @inventory, %{
+             c.head
+             | sequence: c.head.sequence + 1
+           })
+
+    for task <- [
+          %{c.task | "attempt_id" => "other"},
+          %{c.task | "turn_id" => "other"},
+          %{c.task | "owner_epoch" => 2},
+          %{c.task | "deadline_ms" => now() - 1},
+          %{c.task | "max_output_tokens" => 17}
+        ],
+        do: assert(@unauthorized == c.cfg.authorize.(task))
+
+    Local.put({:task, c.digest}, nil)
+    assert @unauthorized == c.cfg.authorize.(c.task)
+    assert :ok == c.cfg.current.(c.id, 1)
+    Local.put(:drain, nil)
+    refute c.cfg.drained?.()
+    Local.put(:custody, nil)
+    refute Policy.witnessed?(c.host, c.cfg, c.receipt, c.ctx)
+    assert {:error, :revoked} == c.cfg.current.(c.id, 1)
+  end
+
+  test "partial, stale, wrong-budget or drifting records withhold new work", c do
+    for {key, changes} <- [
+          {:session, %{"expires_at_ms" => now() - 1}},
+          {:plan, %{inventory_sha256: @other}},
+          {:plan, %{owner_epoch: 2}},
+          {:approval, %{plan_sha256: @other}},
+          {:capacity, %{reason: :pressure}},
+          {:capacity, %{normal_pressure: false}},
+          {:capacity, %{disk_free_bytes: 1}},
+          {:capacity, %{memory_limit_bytes: 1}},
+          {:capacity, %{storage_limit_bytes: 1}},
+          {:capacity, %{inventory_sha256: @other}},
+          {:deployment, %{authorized: false}},
+          {:deployment, %{context_tokens: 2048.0}},
+          {:deployment, %{posture: :unknown}},
+          {:deployment, %{identity: Map.put(c.id, "evidence_sha256", @other)}},
+          {:custody, %{exclusive_engine: false}},
+          {{:task, c.digest}, %{authorized: false}},
+          {{:task, c.digest}, %{max_cost_micros: 1}},
+          {{:task, c.digest}, %{task_floor: 99}},
+          {{:task, c.digest}, %{data_class: :unknown}},
+          {{:task, c.digest}, %{other: true}}
+        ] do
+      original = Local.get(key)
+      Local.change(key, changes)
+
+      assert @unauthorized == c.cfg.authorize.(c.task),
+             "rejected change #{inspect(Map.keys(changes))}"
+
+      Local.put(key, original)
+    end
+
+    assert :ok == c.cfg.authorize.(c.task)
+  end
+
+  test "automatic return needs independent opt-ins and a matching fresh signal", c do
+    assert {:ok, %{mode: :manual}} = Host.review(c.host, c.receipt, :resume, c.ctx)
+    assert @denied == Host.review(c.host, c.receipt, :sample, c.ctx)
+    Local.change(:activation, %{mode: :automatic})
+    assert {:ok, %{mode: :automatic}} = Host.review(c.host, c.receipt, :resume, c.ctx)
+    Local.change(:owner, %{automatic_resume: false})
+    assert @denied == Host.review(c.host, c.receipt, :resume, c.ctx)
+    Local.change(:owner, %{automatic_resume: true})
+    Local.change(:deployment, %{operator_resume: false})
+    assert @denied == Host.review(c.host, c.receipt, :resume, c.ctx)
+    Local.change(:deployment, %{operator_resume: true})
+    Local.change(:capacity, %{reason: :pressure, normal_pressure: false})
+    assert {:error, :pressure} == c.cfg.current.(c.id, 1)
+    assert @denied == Host.review(c.host, c.receipt, :resume, c.ctx)
+    report = %{Local.get(:activation).value.report | "reason" => "pressure", "available" => false}
+    Local.change(:activation, %{mode: :sample, report: report})
+    assert {:ok, ^report} = Host.review(c.host, c.receipt, :sample, c.ctx)
+    refute Policy.witnessed?(c.host, c.cfg, c.receipt, c.ctx)
+    assert Policy.custody?(c.host, c.cfg, c.receipt, c.ctx)
+  end
+
+  test "stale clocks, exceptions, oversize records and blocked providers fail closed", c do
+    owner = Local.get(:owner)
+
+    for invalid <- [
+          %{owner | observed_at_ms: now() - 6000},
+          %{owner | observed_mono_ms: mono() - 6000},
+          %{owner | observed_at_ms: now() + 6000},
+          %{owner | observed_mono_ms: mono() + 6000},
+          %{owner | valid_for_ms: 10_000},
+          %{owner | value: Map.put(owner.value, :extra, String.duplicate("x", 65_536))},
+          %{owner | profile_sha256: @other},
+          :unavailable,
+          nil
+        ] do
+      Local.put(:owner, invalid)
+      refute c.cfg.consent?.()
+    end
+
+    Local.put(:owner, {:blocked, self()})
+    started = mono()
+    refute c.cfg.consent?.()
+    assert mono() - started < 1000
+    assert_receive {:waiting, pid}
+    ref = Process.monitor(pid)
+    assert_receive {:DOWN, ^ref, :process, ^pid, _}, 1000
+  end
+
+  test "the serial journal advances its witness on activation, admission and proven refusal", c do
+    journal =
+      JournalFixture.open(%{directory: c.profile.journal_dir},
+        publish: c.cfg.publish,
+        authorize: c.cfg.authorize,
+        clock: fn -> {now(), mono()} end
+      )
+
+    JournalFixture.activate(journal, c.task)
+    assert {:ok, active} = Journal.checkpoint(journal)
+    assert active.sequence == c.head.sequence + 1
+    assert {:ok, ^active} = c.cfg.checkpoint.()
+    assert @unauthorized == c.cfg.authorize.(c.task)
+    Local.change(:custody, %{checkpoint: active})
+    assert {:ok, ticket} = Journal.admit(journal, c.task)
+    assert {:ok, pending} = Journal.checkpoint(journal)
+    assert pending.sequence == active.sequence + 1
+    assert {:ok, ^pending} = c.cfg.checkpoint.()
+    assert [_] = Journal.holds(journal)
+    assert {:ok, _} = Journal.refuse(ticket, :unavailable)
+    assert {:ok, refused} = Journal.checkpoint(journal)
+    assert refused.sequence == pending.sequence + 1
+    assert {:ok, ^refused} = c.cfg.checkpoint.()
+    assert [] = Journal.holds(journal)
+  end
+
+  test "a fork of the witnessed head cannot be used as the next predecessor", c do
+    changed = %{c.head | sha256: @other}
+    Local.change(:checkpoint, changed)
+    next = %{sequence: c.head.sequence + 1, sha256: @owner}
+    assert {:error, :unconfirmed} == c.cfg.publish.(next)
+    assert {:ok, ^changed} = c.cfg.checkpoint.()
+  end
+
+  test "the journal needs the exact durable successor and independent readback", c do
+    next = %{sequence: c.head.sequence + 1, sha256: @other}
+    assert {:ok, c.head} == c.cfg.checkpoint.()
+    assert {:error, :unconfirmed} == c.cfg.publish.(%{next | sequence: next.sequence + 1})
+
+    for mode <- [:lost, :uncommitted] do
+      Local.put(:mode, mode)
+      assert {:error, :unconfirmed} == c.cfg.publish.(next)
+      assert {:ok, c.head} == c.cfg.checkpoint.()
+    end
+
+    Local.put(:mode, :ok)
+    assert :ok == c.cfg.publish.(next)
+    assert {:ok, next} == c.cfg.checkpoint.()
+    assert {:error, :unconfirmed} == c.cfg.publish.(next)
+    refute c.cfg.drained?.()
+    refute Host.custody?(c.host, c.receipt, c.id, 1, @inventory, next)
+  end
+
+  test "successful HTTP cannot prove termination or replace a matching audited record", c do
+    response = %{status: 200, stream: false}
+    query = JournalFixture.query(c.task)
+    assert :unknown == c.cfg.confirm.(c.task, response)
+    assert {:error, :verification_required} == c.cfg.verify.(query, "incident")
+    key = {:physical, c.digest}
+
+    proof = %{
+      assignment: c.task,
+      verdict: :completed,
+      checkpoint: c.head,
+      reference_sha256: Recipe.sha("incident"),
+      independently_verified: true
+    }
+
+    Local.put(key, Map.put(c.stamp, :value, proof))
+    assert :completed == c.cfg.confirm.(c.task, response)
+    assert :unknown == c.cfg.confirm.(c.task, %{response | status: 500})
+    assert {:ok, :completed} == c.cfg.verify.(query, "incident")
+    assert {:error, :verification_required} == c.cfg.verify.(query, "other")
+
+    for verdict <- [:cancelled, :not_started] do
+      Local.change(key, %{verdict: verdict})
+      assert :unknown == c.cfg.confirm.(c.task, response)
+      assert {:ok, verdict} == c.cfg.verify.(query, "incident")
+    end
+
+    for changes <- [
+          %{independently_verified: false},
+          %{checkpoint: %{c.head | sha256: @other}},
+          %{assignment: %{c.task | "attempt_id" => "other"}},
+          %{verdict: :unknown}
+        ] do
+      Local.put(key, Map.put(c.stamp, :value, Map.merge(proof, changes)))
+      assert :unknown == c.cfg.confirm.(c.task, response)
+      assert {:error, :verification_required} == c.cfg.verify.(query, "incident")
+    end
+  end
+
+  test "the real controller can commission with independently committed authority and cannot invent it",
+       c do
+    {:ok, h} = Runtime.start_for_test(c.profile.channel, c.host)
+    {:ok, point} = Runtime.public_key(h)
+    challenge = Base.url_encode64(<<1::256>>, padding: false)
+    assert {:ok, _} = Runtime.certification(h, challenge, @other)
+    der = Authority.certify(c.ca, "worker", point, :client, days: 1)
+    assert {:ok, leaf} = Runtime.install(h, der)
+    receipt = %{c.receipt | "channel_sha256" => leaf}
+    Local.change(:session, %{"channel_sha256" => leaf})
+    assert :ok = Runtime.accept(h, receipt)
+    assert Runtime.current?(h, receipt)
+    Local.change(:owner, %{consent: false})
+    refute Runtime.current?(h, receipt)
+    Local.change(:owner, %{consent: true})
+    refute Runtime.current?(h, receipt)
+    :ok = Runtime.stop(h)
+  end
+end
