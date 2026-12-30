@@ -27,9 +27,10 @@ struct ProxyRequest: Sendable {
     var data: Data {
       let body =
         #"{"error":{"type":"ixway_connect_error","message":"Cannot route this request through Ixway Connect."}}"#
+      let hint = self == .unauthorized ? "X-Should-Retry: false\r\n" : ""
       return Data(
         ("HTTP/1.1 \(rawValue) Request refused\r\nConnection: close\r\n"
-          + "Content-Type: application/json\r\nCache-Control: no-store\r\n"
+          + hint + "Content-Type: application/json\r\nCache-Control: no-store\r\n"
           + "Content-Length: \(body.utf8.count)\r\n\r\n" + body).utf8)
     }
   }

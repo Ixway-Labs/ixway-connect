@@ -207,6 +207,11 @@ final class Exchange: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     var head = "HTTP/1.1 \(code) Response\r\n"
     head += "Connection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n"
     if code != 204 { head += "Transfer-Encoding: chunked\r\n" }
+    // Retrying with the same credential cannot fix a 401. Preserve an explicit
+    // gateway refusal (such as spent quota), never instructions to retry.
+    if code == 401 || response.value(forHTTPHeaderField: "X-Should-Retry") == "false" {
+      head += "X-Should-Retry: false\r\n"
+    }
     let allowed = [
       "content-type", "request-id", "x-request-id", "retry-after", "openai-version",
       "openai-processing-ms", "anthropic-version", "x-codex-turn-state",

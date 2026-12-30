@@ -72,7 +72,7 @@ private struct Received: Sendable {
 /// A synthetic HTTP origin accepting only IPv4 loopback connections.
 private final class Origin: @unchecked Sendable {
   enum Action: Sendable {
-    case reply(Int, Data)
+    case reply(Int, Data, headers: [String] = [])
     case events(Int, Data, holdOpen: Bool)
     case waitForCancellation, interrupt, shortResponse, redirect
   }
@@ -154,11 +154,12 @@ private final class Origin: @unchecked Sendable {
   private func reply(_ client: NWConnection) {
     let response: Data
     switch action {
-    case .reply(let code, let body):
+    case .reply(let code, let body, let headers):
       let head =
         "HTTP/1.1 \(code) Synthetic\r\nContent-Type: application/json\r\n"
         + "Connection: close\r\nContent-Length: \(body.count)\r\nSet-Cookie: discarded\r\n"
-        + "X-Request-Id: example\r\nX-Private: withheld\r\n\r\n"
+        + "X-Request-Id: example\r\nX-Private: withheld\r\n"
+        + headers.map { $0 + "\r\n" }.joined() + "\r\n"
       response = Data(head.utf8) + body
     case .events(let code, let body, let holdOpen):
       let head =
@@ -297,8 +298,51 @@ private let codexBody = Data(#"{ "model":"example-coding", "input":[] }"#.utf8)
   await h.issuer.revoke()
   let (_, denied) = try await h.run(codex)
   #expect(denied.statusCode == 401)
+  #expect(denied.value(forHTTPHeaderField: "X-Should-Retry") == "false")
   #expect(h.service.state == .signedOut)
   #expect(h.origin.requests.count == 4)
+}
+
+@Test func preservesOnlyAnExplicitRetryRefusal() async throws {
+  let body = Data(#"{"error":{"type":"rate_limit_error"}}"#.utf8)
+  let cases: [(Int, [String], String?)] = [
+    (429, ["X-Should-Retry: false"], "false"),
+    (429, [], nil),
+    (503, [], nil),
+    (503, ["X-Should-Retry: true"], nil),
+    (429, ["X-Should-Retry: false-ish"], nil),
+    (429, ["X-Should-Retry: false, false"], nil),
+    (429, ["X-Should-Retry: false", "x-should-retry: false"], nil),
+    (429, ["X-Should-Retry: false", "x-should-retry: true"], nil),
+  ]
+  for (code, hints, expected) in cases {
+    let h = try Harness(.reply(code, body, headers: hints + ["Retry-After: 5"]))
+    defer { h.stop() }
+    let (data, response) = try await h.run(h.request(.codex, "/v1/responses", codexBody))
+    #expect(response.statusCode == code)
+    #expect(data == body)
+    #expect(response.value(forHTTPHeaderField: "X-Should-Retry") == expected, "\(hints)")
+    #expect(response.value(forHTTPHeaderField: "Retry-After") == "5")
+    #expect(response.value(forHTTPHeaderField: "X-Request-ID") == "example")
+    #expect(response.value(forHTTPHeaderField: "X-Private") == nil)
+    #expect(h.origin.requests.count == 1)
+  }
+}
+
+@Test func upstreamUnauthorizedAlwaysDiscouragesRetries() async throws {
+  let body = Data(#"{"error":{"type":"authentication_error"}}"#.utf8)
+  let claude = Data(#"{"model":"example-writing","messages":[]}"#.utf8)
+  for hints in [[], ["X-Should-Retry: true"], ["X-Should-Retry: false", "x-should-retry: true"]] {
+    let h = try Harness(.reply(401, body, headers: hints))
+    defer { h.stop() }
+    let (data, response) = try await h.run(h.request(.claudeCode, "/v1/messages", claude))
+    #expect(response.statusCode == 401)
+    #expect(response.value(forHTTPHeaderField: "X-Should-Retry") == "false")
+    #expect(data == body)
+    #expect(h.service.state == .signedOut)
+    #expect(h.origin.requests.count == 1)
+    #expect(await h.issuer.observations.isEmpty)
+  }
 }
 
 @Test func deniedRequestsNeverReachTheIssuerOrUpstream() async throws {
@@ -386,6 +430,7 @@ private let codexBody = Data(#"{ "model":"example-coding", "input":[] }"#.utf8)
   await h.issuer.setOffline(true)
   let (_, refused) = try await h.run(req)
   #expect(refused.statusCode == 503)
+  #expect(refused.value(forHTTPHeaderField: "X-Should-Retry") == nil)
   #expect(h.service.state == .offline)
   #expect(h.origin.requests.isEmpty)
   await h.issuer.setOffline(false)
