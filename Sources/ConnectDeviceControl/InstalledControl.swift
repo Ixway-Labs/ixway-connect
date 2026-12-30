@@ -3,8 +3,8 @@ import ConnectWire
 import ConnectWorkerPipe
 import Foundation
 
-/// Version one commissions a device only. The service cannot return a
-/// runtime, supply credentials, execute a command or change the site pins.
+/// Commissioning is the default. The caller pins the expected capability of
+/// its installed release. No request can change it or supply runtime authority.
 struct InstalledControl: Sendable {
   typealias Call = @Sendable (WorkerOperation, Data, Int) async throws -> Data
   let isOpen: @Sendable () -> Bool
@@ -49,12 +49,11 @@ struct InstalledControl: Sendable {
     return object
   }
 
-  func greet() async throws {
+  func greet(runtime: Bool = false) async throws {
     let reply = try await ask(.hello)
-    guard reply.count == 3, Self.equals(reply["runtime"], false),
+    guard reply.count == 3, Self.equals(reply["runtime"], runtime),
       Self.equals(reply["enrollment"], true),
-      let version = reply["version"] as? NSNumber, CFGetTypeID(version) != CFBooleanGetTypeID(),
-      ["i", "s", "q", "l"].contains(String(cString: version.objCType)), version == 1
+      WorkerReply.integer(reply["version"]) == 1
     else { throw EnrollmentError.invalidReply }
   }
 
@@ -93,28 +92,52 @@ struct InstalledControl: Sendable {
     }
   }
 
-  private func accepted(_ reply: [String: Any]) throws {
+  private func accepted(_ reply: [String: Any], runtime: Bool) throws {
     guard reply.count == 2, Self.equals(reply["current"], true),
-      Self.equals(reply["runtime"], false)
+      Self.equals(reply["runtime"], runtime)
     else { throw EnrollmentError.denied }
   }
 
-  func accept(_ session: DeviceSession) async throws {
+  func accept(_ session: DeviceSession, runtime: Bool = false) async throws {
     let receipt = try CheckedJSON.object(session.receipt)
     guard receipt.count == 6, session.current,
       try JSONSerialization.data(
         withJSONObject: receipt, options: [.sortedKeys, .withoutEscapingSlashes]) == session.receipt
     else { throw EnrollmentError.stale }
-    try accepted(await ask(.session, ["receipt": receipt]))
+    try accepted(await ask(.session, ["receipt": receipt]), runtime: runtime)
   }
 
-  func check() async throws {
-    try accepted(await ask(.status, timeout: 2_000))
+  func check(runtime: Bool = false) async throws {
+    try accepted(await ask(.status, timeout: 2_000), runtime: runtime)
+  }
+
+  func preview() async throws -> WorkerPreview {
+    try InstalledRuntimeWire.preview(await ask(.preview))
+  }
+
+  func apply(planSHA256: String) async throws {
+    let reply = try await ask(.apply, InstalledRuntimeWire.plan(planSHA256), timeout: 65_000)
+    try InstalledRuntimeWire.require(reply, phase: "started")
+  }
+
+  func load(planSHA256: String) async throws {
+    let reply = try await ask(.load, InstalledRuntimeWire.plan(planSHA256), timeout: 35_000)
+    try InstalledRuntimeWire.require(reply, phase: "loaded")
+  }
+
+  func doctor(bound: Bool) async throws -> Int64 {
+    try InstalledRuntimeWire.resident(await ask(.doctor, timeout: 18_000), bound: bound)
+  }
+
+  func bind() async throws {
+    try InstalledRuntimeWire.empty(await ask(.bind, timeout: 25_000))
+  }
+
+  func report(resume: Bool) async throws {
+    try InstalledRuntimeWire.empty(await ask(resume ? .resume : .sample, timeout: 2_000))
   }
 
   func pause(drain: Bool) async throws {
-    guard try await ask(drain ? .drain : .pause, timeout: 2_000).isEmpty else {
-      throw EnrollmentError.invalidReply
-    }
+    try InstalledRuntimeWire.empty(await ask(drain ? .drain : .pause, timeout: 2_000))
   }
 }

@@ -12,6 +12,15 @@ package struct WorkerReply: Sendable, CustomStringConvertible, CustomDebugString
   package let body: Data
   package var description: String { ok ? "Worker accepted" : "Worker refused" }
   package var debugDescription: String { description }
+
+  /// Frame v1 uses unsigned JSON integers within the exact wire range.
+  package static func integer(_ value: Any?) -> Int64? {
+    guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+      ["i", "q", "s", "l"].contains(String(cString: number.objCType)),
+      (0...9_007_199_254_740_991).contains(number.int64Value)
+    else { return nil }
+    return number.int64Value
+  }
 }
 
 /// App and worker independently check the schema for each operation. This
@@ -39,9 +48,7 @@ enum WorkerFrame {
   static func reply(_ data: Data, id: UUID) throws -> WorkerReply {
     guard (2...maximum).contains(data.count),
       let object = try? CheckedJSON.object(data), object.count == 4,
-      let version = object["v"] as? NSNumber,
-      CFGetTypeID(version) != CFBooleanGetTypeID(),
-      !["f", "d"].contains(String(cString: version.objCType)), version == 1,
+      WorkerReply.integer(object["v"]) == 1,
       object["id"] as? String == id.uuidString.lowercased(),
       let ok = object["ok"] as? NSNumber, CFGetTypeID(ok) == CFBooleanGetTypeID(),
       let body = object["body"] as? [String: Any], allowed(body),
@@ -77,9 +84,7 @@ enum WorkerFrame {
       if ["context_tokens", "max_output_tokens", "input_tokens", "output_tokens", "total_tokens"]
         .contains(key)
       {
-        guard let count = value as? NSNumber, CFGetTypeID(count) != CFBooleanGetTypeID(),
-          !["f", "d"].contains(String(cString: count.objCType)),
-          (0...Int64(Int32.max)).contains(count.int64Value)
+        guard let count = WorkerReply.integer(value), count <= Int64(Int32.max)
         else { return false }
         continue
       }
@@ -116,6 +121,10 @@ enum WorkerFrame {
         && !normalized.contains("\\") && !normalized.contains("bearer ")
         && !normalized.hasPrefix("basic ") && !normalized.contains("private key")
     }
-    return value is NSNumber || value is NSNull
+    // Validate before Foundation re-encodes integral floats such as 1.0 as 1.
+    if let number = value as? NSNumber {
+      return CFGetTypeID(number) == CFBooleanGetTypeID() || WorkerReply.integer(number) != nil
+    }
+    return value is NSNull
   }
 }
