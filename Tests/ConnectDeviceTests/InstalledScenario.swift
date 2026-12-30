@@ -188,7 +188,9 @@ actor InstalledChild {
   init(
     _ behavior: InstalledChild.Behavior = .healthy,
     authority: InstalledAuthority = InstalledAuthority(),
-    runtime: (any RuntimeReview)? = nil
+    runtime: (any RuntimeReview)? = nil,
+    sessionMS: Int64 = 300_000,
+    clock: @escaping @Sendable () -> ContinuousClock.Instant = { .now }
   ) throws {
     let issuer = InstalledFixtureIssuer()
     let trust = try DeviceTrust(
@@ -198,7 +200,7 @@ actor InstalledChild {
     let channel = try InstalledChannel(
       trust: trust, root: root, server: "worker.example.invalid",
       serverSHA256: Data("server".utf8).digest, ip: "127.0.0.1", port: 46501)
-    let gateway = InstalledGateway(trust, issuer)
+    let gateway = InstalledGateway(trust, issuer, sessionMS: sessionMS)
     let memory = MemoryVault(gateway)
     let child = InstalledChild(root, mode: behavior)
     let link = InstalledDeviceLink(
@@ -214,7 +216,7 @@ actor InstalledChild {
     self.link = link
     device = DeviceController(
       trust: trust, link: link, vault: InstalledVault(memory: memory),
-      readings: readings.input())
+      readings: readings.input(), idleClock: clock)
   }
 
   func start() async {

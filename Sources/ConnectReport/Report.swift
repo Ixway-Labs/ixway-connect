@@ -256,7 +256,11 @@ public final class DeviceReports {
       } else {
         interrupted = false
       }
-      let cutoff = min(verdict.expiresAtMS, session.expiresAtMS, deployment.deadline.limit)
+      // The worker accepts at most five seconds of local evidence. Preserve
+      // the original observation and shorten it at every earlier deadline.
+      let cutoff = min(
+        verdict.expiresAtMS, verdict.observedAtMS + 5_000,
+        session.expiresAtMS, deployment.deadline.limit)
       guard cutoff > nowMS() else { throw EnrollmentError.stale }
       report = try encode([
         "schema_version": 2, "identity": CheckedJSON.object(deployment.identity),

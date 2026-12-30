@@ -31,7 +31,10 @@ actor InstalledGateway: EnrollmentEndpoint {
   private(set) var certificationCount = 0
   var waiting: Bool { held != nil }
 
-  init(_ trust: DeviceTrust, _ issuer: InstalledFixtureIssuer) {
+  private let sessionMS: Int64
+
+  init(_ trust: DeviceTrust, _ issuer: InstalledFixtureIssuer, sessionMS: Int64 = 300_000) {
+    self.sessionMS = sessionMS
     self.trust = trust
     self.issuer = issuer
   }
@@ -130,7 +133,7 @@ actor InstalledGateway: EnrollmentEndpoint {
     ]
     let receipt: Document = [
       "schema_version": 1, "public_key_sha256": identity.digest,
-      "channel_sha256": leaf.digest, "expires_at_ms": nowMS() + 300_000,
+      "channel_sha256": leaf.digest, "expires_at_ms": nowMS() + sessionMS,
       "scopes": ["inventory:write", "desired:read"], "fence": fence,
     ]
     accepted = try encode(receipt)

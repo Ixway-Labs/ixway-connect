@@ -75,6 +75,11 @@ func reviewed(_ policy: ApprovedPolicy, operatorResume: Bool = false, hash: Stri
   let metadata = try CheckedJSON.object(try #require(report.availability))
   #expect(metadata.count == 9)
   #expect(metadata["reason"] as? String == "idle")
+  let verdict = sample.disclosure.availability
+  #expect(integer(metadata["observed_at_ms"]) == verdict.observedAtMS)
+  let lifetime = try #require(integer(metadata["valid_for_ms"]))
+  #expect((1...5000).contains(lifetime))
+  #expect(lifetime <= verdict.validForMS)
   let identity = try #require(metadata["identity"] as? Document)
   #expect(try encode(identity) == deployment.identity)
   #expect(identity["resource_id"] as? String == session.resourceID)

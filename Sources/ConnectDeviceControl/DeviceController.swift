@@ -110,6 +110,48 @@ public enum DeviceProblem: Equatable, Sendable {
   }
   private var installed: InstalledDeviceLink? { link as? InstalledDeviceLink }
   package var supportsRuntime: Bool { installed?.runtime != nil }
+  package var canQueueRuntime: Bool { installed?.idleReview != nil }
+  package private(set) var idlePlan: RuntimePlan?
+  package var idleStage: IdleStage? { idleReview?.stage }
+  package var idleChoices: IdleChoices? { idleReview?.choices }
+  private var idleReview: IdleReview?
+
+  package func describeRuntime() {
+    guard !busy, idleReview == nil, let installed, let handoff,
+      handoff.state == .paused, !handoff.deploymentBound, inventory == nil
+    else { return }
+    do {
+      idlePlan = try installed.localPlan()
+      problem = nil
+    } catch {
+      idlePlan = nil
+      problem = .runtimeReview
+    }
+  }
+
+  package func queueRuntime(_ plan: RuntimePlan, choices: IdleChoices) {
+    guard !busy, idleReview == nil, let installed, let handoff, inventory == nil else { return }
+    guard plan == idlePlan, choices.ready else {
+      problem = .noConsent
+      return
+    }
+    do {
+      idleReview = try IdleReview(
+        plan: plan, choices: choices, handoff: handoff, link: installed, readings: readings,
+        clock: idleClock)
+      problem = nil
+    } catch {
+      idlePlan = nil
+      problem = .runtimeReview
+    }
+  }
+
+  private func endIdleReview(_ error: Error) {
+    let uncertain = runtimeAction != nil || error as? EnrollmentError == .uncertain
+    let pending = inventoryDelivery == .pending || inventoryDelivery == .uncertain
+    close(.stopped)
+    problem = pending ? .unknown : (uncertain ? .runtimeUnknown : .runtimeReview)
+  }
   package var runtimeStep: RuntimeStep { installed?.step ?? .inactive }
   package var runtimePlan: RuntimePlan? { installed?.plan }
   package var residentBytes: Int64? { installed?.residentBytes }
@@ -124,7 +166,8 @@ public enum DeviceProblem: Equatable, Sendable {
   /// Installation and model loading each require a fresh decision about
   /// the exact displayed plan. Neither decision gives permission to serve.
   package func prepareRuntime(_ action: RuntimeAction, consent: Bool = false) async {
-    guard let installed, installed.runtime != nil, let token = attempt, !busy,
+    guard idleReview == nil, !canQueueRuntime, let installed, installed.runtime != nil,
+      let token = attempt, !busy,
       let handoff, inventory == nil, handoff.state == .paused, !handoff.deploymentBound
     else { return }
     switch action {
@@ -165,6 +208,7 @@ public enum DeviceProblem: Equatable, Sendable {
   private let vault: any IdentityVault
   private let link: (any DeviceLink)?
   private let readings: DeviceReadings
+  private let idleClock: @Sendable () -> ContinuousClock.Instant
   private var attempt: UUID?
   private var record: Registration?
   private var enrollment: Enrollment?
@@ -178,8 +222,11 @@ public enum DeviceProblem: Equatable, Sendable {
   }
 
   init(
-    trust: DeviceTrust?, link: (any DeviceLink)?, vault: any IdentityVault, readings: DeviceReadings
+    trust: DeviceTrust?, link: (any DeviceLink)?, vault: any IdentityVault,
+    readings: DeviceReadings,
+    idleClock: @escaping @Sendable () -> ContinuousClock.Instant = { .now }
   ) {
+    self.idleClock = idleClock
     self.trust = trust
     self.link = link
     self.vault = vault
@@ -392,10 +439,12 @@ public enum DeviceProblem: Equatable, Sendable {
   /// A new inventory report under the same consent, while waiting for
   /// deployment review. It cannot include a positive availability verdict.
   public func sendFreshInventory() {
-    guard !busy, inventoryDelivery != .pending, let handoff, inventory == nil, let token = attempt,
+    guard idleReview == nil, !busy, inventoryDelivery != .pending, let handoff, inventory == nil,
+      let token = attempt,
       !handoff.deploymentBound, handoff.state == .paused
     else { return }
     do {
+      idlePlan = nil
       try handoff.sendFreshInventory()
       problem = nil
     } catch {
@@ -404,7 +453,7 @@ public enum DeviceProblem: Equatable, Sendable {
   }
 
   public func resumeWhenIdle() {
-    guard !busy, let handoff, inventory == nil else { return }
+    guard idleReview == nil, !busy, let handoff, inventory == nil else { return }
     do {
       try handoff.arm()
       problem = nil
@@ -419,13 +468,28 @@ public enum DeviceProblem: Equatable, Sendable {
   private func suspend(drain: Bool) {
     // A blocked installer cannot acknowledge a pause on the same pipe.
     // Retire the unpublished worker immediately and keep its outcome open.
-    if runtimeAction != nil { stop() } else { handoff?.pause(drain: drain) }
+    if runtimeAction != nil || idleReview?.unfinished == true {
+      stop()
+    } else {
+      idlePlan = nil
+      handoff?.pause(drain: drain)
+    }
   }
 
   /// Invoke locally while the foreground controller exists. No session
   /// refresh, automatic activation or re-enrollment runs from this timer.
   public func check() {
     if let handoff, let token = attempt {
+      if let job = idleReview, job.unfinished {
+        do {
+          try job.check { [weak self, weak job] error in
+            if let self, let job, self.idleReview === job { self.endIdleReview(error) }
+          }
+        } catch {
+          endIdleReview(error)
+          return
+        }
+      }
       handoff.check()
       if handoff.state == .stopped || !handoff.session.current
         || installed?.operationCurrent == false
@@ -458,7 +522,7 @@ public enum DeviceProblem: Equatable, Sendable {
   }
 
   public func stop() {
-    let uncertain = awaitingReceipt
+    let uncertain = awaitingReceipt || inventoryDelivery == .pending
     let pending = runtimeAction != nil
     close(.stopped)
     if uncertain { problem = .unknown }
@@ -466,6 +530,9 @@ public enum DeviceProblem: Equatable, Sendable {
   }
 
   private func close(_ reason: DeviceWithdrawal) {
+    idleReview?.cancel()
+    idleReview = nil
+    idlePlan = nil
     awaitingReceipt = false
     let current = attempt
     attempt = nil

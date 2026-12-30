@@ -205,7 +205,9 @@ package enum InstalledInventoryStatus: Equatable, Sendable {
       active.watch = Task { @MainActor [weak self] in
         while !Task.isCancelled {
           do { try await Task.sleep(for: .seconds(2)) } catch { return }
-          guard let self, await self.refresh(ticket) else { return }
+          guard let self, let live = self.live, live.ticket == ticket else { return }
+          if live.checking { continue }
+          guard await self.poll(attempt: live.id) else { return }
         }
       }
       return DeviceApproval(
@@ -225,10 +227,13 @@ package enum InstalledInventoryStatus: Equatable, Sendable {
     return runtime?.current(candidate, action: operation, session: session) == true
   }
 
-  private func refresh(_ ticket: UUID) async -> Bool {
-    guard let active = live, active.ticket == ticket, let wire = active.wire,
-      let session = active.session
+  /// The status heartbeat may also be requested before a foreground operation.
+  /// A missed deadline cannot be healed by requesting a fresh reading.
+  func poll(attempt: UUID) async -> Bool {
+    guard let active = live, active.id == attempt, !active.checking,
+      let wire = active.wire, let session = active.session
     else { return false }
+    let ticket = active.ticket
     do {
       guard current(receipt: session.receipt, attempt: active.id) else {
         throw EnrollmentError.stale
@@ -391,6 +396,33 @@ package enum InstalledInventoryStatus: Equatable, Sendable {
     }
   }
 
+  var idleReview: (any IdleRuntimeReview)? { runtime as? any IdleRuntimeReview }
+
+  func localPlan(inventorySHA256 original: String? = nil) throws -> RuntimePlan {
+    guard let active = live, let review = idleReview, let session = active.session,
+      let policy = active.policy, let inventory = active.inventorySHA256,
+      session.policy.allowWorkWhenIdle, step == .inactive, operation == nil,
+      active.identity == nil, active.sending == nil, authority.authorized(active.ticket),
+      original != nil || active.receipt?.current == true
+    else { throw EnrollmentError.stale }
+    let digest = original ?? inventory
+    let candidate = try review.plan(session: session, policy: policy, inventorySHA256: digest)
+    guard candidate.receiptSHA256 == sha256(session.receipt),
+      candidate.policySHA256 == policy.sha256,
+      candidate.inventorySHA256 == digest,
+      RuntimePlan.storageBytes <= session.policy.storageLimitBytes,
+      RuntimePlan.estimatedBytes <= session.policy.memoryLimitBytes
+    else { throw EnrollmentError.invalidPolicy }
+    return candidate
+  }
+
+  var pipeReady: Bool {
+    guard let active = live, operation == nil, !active.checking, active.pausing == nil,
+      active.pauseIntent == nil, active.sending == nil, active.availability == nil
+    else { return false }
+    return authority.authorized(active.ticket)
+  }
+
   func proposal() -> ReviewedDeployment? {
     guard step == .checked, operation == nil, let active = live, let policy = active.policy,
       let runtime, let plan, let residentBytes, let acknowledgement = active.receipt,
@@ -407,7 +439,9 @@ package enum InstalledInventoryStatus: Equatable, Sendable {
   // No request can enable the worker. An independently approved release
   // describes this exact local plan and must keep authorizing it on both
   // sides of each bounded operation. Never replay a failed pipe operation.
-  func prepareRuntime(_ action: RuntimeAction, for handoff: DeviceHandoff) async throws {
+  func prepareRuntime(
+    _ action: RuntimeAction, for handoff: DeviceHandoff, reviewed: RuntimePlan? = nil
+  ) async throws {
     guard let active = live, let runtime, let session = active.session, let policy = active.policy,
       active.id == handoff.attempt, session.receipt == handoff.session.receipt,
       session.policy.allowWorkWhenIdle, handoff.state == .paused, !handoff.deploymentBound,
@@ -420,7 +454,10 @@ package enum InstalledInventoryStatus: Equatable, Sendable {
     var deployment: ReviewedDeployment?
     switch (step, action) {
     case (.inactive, .preview):
-      guard let digest = active.inventorySHA256, active.receipt?.current == true
+      // A new, acknowledged observation checks present authority. It cannot
+      // replace the original inventory anchor in the owner's exact plan.
+      guard let digest = reviewed?.inventorySHA256 ?? active.inventorySHA256,
+        active.receipt?.current == true
       else { throw EnrollmentError.expired }
       candidate = try runtime.plan(session: session, policy: policy, inventorySHA256: digest)
       guard candidate.receiptSHA256 == sha256(session.receipt),
@@ -443,6 +480,7 @@ package enum InstalledInventoryStatus: Equatable, Sendable {
     default: throw EnrollmentError.denied
     }
 
+    if let reviewed, candidate != reviewed { throw EnrollmentError.invalidPolicy }
     try require(active)
     guard runtime.current(candidate, action: action, session: session),
       authority.begin(active.ticket, action: action)
