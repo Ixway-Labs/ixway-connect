@@ -6,7 +6,7 @@ defmodule IxwayWorker.Bridge.Native do
   @fields ~w(model messages max_tokens temperature stream stream_options)
   @reasons ~w(stop length)
 
-  def request(bytes, model, limit, context) do
+  def request(bytes, model, limit, context, workload) do
     with {:ok, %{"model" => ^model, "messages" => messages, "max_tokens" => n} = body} <-
            decode(bytes),
          true <- Map.keys(body) -- @fields == [],
@@ -17,6 +17,7 @@ defmodule IxwayWorker.Bridge.Native do
          stream when is_boolean(stream) <- Map.get(body, "stream", false),
          true <- options?(body, stream),
          true <- messages?(messages),
+         true <- IxwayWorker.Bridge.Workload.accepts?(workload, body, byte_size(bytes)),
          # Conservative preflight for the reviewed byte-level vocabulary.
          # The coordinator must also approve the pinned template and its
          # actual context budget. Never truncate the supplied conversation.

@@ -110,7 +110,7 @@ defmodule IxwayWorker.Controller.Admission do
     authorize = &authorize(worker, cfg.authorize, &1)
 
     with {:ok, bridge} <-
-           Bridge.new(
+           Bridge.for_device(
              journal: journal,
              identity: id,
              owner_epoch: epoch,

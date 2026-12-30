@@ -69,8 +69,14 @@ See `Control.Runtime.Records` for the exact record shapes. Keep owner
 consent, committed enrollment, plan approval, measured deployment, capacity,
 activation, task permission, physical custody and terminal proof independent.
 The host recomputes the plan and checks its full approval list. Task permission
-is limited to a matching synthetic assignment with zero paid budget. Neither
-a successful provider reply nor a parent command proves physical termination.
+is limited to a matching synthetic assignment with zero paid budget. The
+controller uses `Bridge.for_device/1` to admit only a single user message
+from the ten reviewed arithmetic tasks. The local check runs before the
+worker opens the inference socket and preserves approved bytes. A system
+message, history, extra field or different task cannot expand that scope.
+`Bridge.new/1` is a general protocol adapter and does not enforce this
+device policy. A successful reply or parent command cannot prove physical
+termination.
 If any required evidence is unavailable, keep sharing disabled.
 
 ## One physical owner

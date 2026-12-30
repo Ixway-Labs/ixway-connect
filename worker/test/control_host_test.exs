@@ -1,4 +1,5 @@
 Code.require_file("journal_helper.exs", __DIR__)
+Code.require_file("bridge_helper.exs", __DIR__)
 
 defmodule IxwayWorker.Control.HostTest do
   use ExUnit.Case, async: false
@@ -1038,6 +1039,28 @@ defmodule IxwayWorker.Control.HostTest do
              Controller.status(worker)
 
     refute_received {:publication, _}
+    send(task.pid, :finish)
+    Task.await(task)
+  end
+
+  test "an approved device assignment cannot send other text to the local endpoint", c do
+    {task, worker} = offered(c)
+    state = :sys.get_state(worker.pid)
+    {:ok, listener} = :gen_tcp.listen(0, [:binary, ip: {127, 0, 0, 1}, active: false])
+    {:ok, port} = :inet.port(listener)
+    {:ok, callbacks} = Controller.Admission.callbacks(state, c.id, 1, port)
+    Local.put(:authorized_request, c.task)
+    {:ok, handle} = callbacks[:admit].(c.task)
+    payload = IxwayWorker.BridgeFixture.request()
+    exchange = IxwayWorker.BridgeExchange.new(self(), [payload], fn _ -> :ok end)
+    assert :ok = IxwayWorker.Bridge.serve(handle, exchange, IxwayWorker.BridgeExchange)
+    assert_received :eof
+    assert_received {:status, 422, _}
+    assert_received {:finish, %{"execution" => "refused_before_start"}}
+    assert {:error, :timeout} = :gen_tcp.accept(listener, 0)
+    assert Journal.holds(state.journal) == []
+    assert {:error, :duplicate} = callbacks[:admit].(c.task)
+    :gen_tcp.close(listener)
     send(task.pid, :finish)
     Task.await(task)
   end

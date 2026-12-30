@@ -25,7 +25,7 @@ defmodule IxwayWorker.Bridge do
   @keys ~w(journal identity owner_epoch engine_port model max_request_bytes max_response_bytes
            max_output_tokens context_tokens authorize verify_socket confirm)a
   @derive {Inspect, only: []}
-  defstruct @keys
+  defstruct @keys ++ [workload: :native]
 
   @opaque t :: %__MODULE__{}
   @opaque handle :: %{bridge: t(), ticket: Journal.ticket(), deadline: integer()}
@@ -41,6 +41,17 @@ defmodule IxwayWorker.Bridge do
       {:ok, bridge}
     else
       _ -> {:error, :invalid_binding}
+    end
+  end
+
+  @doc """
+  Bind a device to the pinned synthetic workload. The request body and
+  transport assignment cannot select or relax this local restriction.
+  """
+  @spec for_device(keyword()) :: {:ok, t()} | {:error, :invalid_binding}
+  def for_device(options) do
+    with {:ok, bridge} <- new(options) do
+      {:ok, %{bridge | workload: :synthetic_chat}}
     end
   end
 
@@ -158,7 +169,7 @@ defmodule IxwayWorker.Bridge do
     b = handle.bridge
     limit = handle.ticket.assignment["max_output_tokens"]
 
-    with {:ok, stream} <- Native.request(bytes, b.model, limit, b.context_tokens),
+    with {:ok, stream} <- Native.request(bytes, b.model, limit, b.context_tokens, b.workload),
          :ok <- authorize(handle) do
       owner = self()
       ref = make_ref()
