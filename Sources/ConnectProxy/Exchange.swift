@@ -22,6 +22,7 @@ final class Exchange: NSObject, URLSessionDataDelegate, @unchecked Sendable {
   private var queued = Data()
   private var expected: Int64 = -1
   private var received: Int64 = 0
+  private var lengthMatches: Bool { expected < 0 || received == expected }
   private var responseTool: ProxyTool?
   private var stream: StreamObservation?
   private var completed = false
@@ -107,8 +108,18 @@ final class Exchange: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     buffer = Data()
     // A FIN, error or another request cancels the exchange even while the
     // issuer or gateway is silent. This listener does not pipeline requests.
-    socket.receive(minimumIncompleteLength: 1, maximumLength: 1) { [weak self] _, _, _, _ in
-      self?.close()
+    socket.receive(minimumIncompleteLength: 1, maximumLength: 1) {
+      [weak self] data, _, complete, error in
+      guard let self, !self.closed else { return }
+      // Some tools disconnect on the terminal event. This records only an
+      // observed gateway reply, never delivery to the tool.
+      let disconnected = (complete && error == nil) || error == .posix(.ECONNRESET)
+      if disconnected, data?.isEmpty ?? true, self.lengthMatches,
+        self.stream?.acceptsClientClose == true
+      {
+        self.observeReply()
+      }
+      self.close()
     }
     resolve(draft, tool: request.tool)
   }
@@ -236,7 +247,9 @@ final class Exchange: NSObject, URLSessionDataDelegate, @unchecked Sendable {
       return
     }
     received += Int64(data.count)
-    if stream?.receive(data) == true, expected < 0 || received == expected { observeReply() }
+    // An interruption can complete a truncated frame before its error arrives.
+    // Forward immediately, but leave the observation provisional.
+    _ = stream?.receive(data)
     pending += data.count
     queued.append(data)
     drain()
@@ -271,13 +284,13 @@ final class Exchange: NSObject, URLSessionDataDelegate, @unchecked Sendable {
 
   func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
     guard !ending, !closed else { return }
-    guard error == nil, committed, expected < 0 || received == expected else {
+    guard error == nil, committed, lengthMatches else {
       update(.offline, false)
       // Never emit a second status line or a successful end after partial output.
       if committed { close() } else { reject(.badGateway) }
       return
     }
-    if stream?.acceptsHTTPEnd ?? true { observeReply() }
+    if stream?.finish() ?? true { observeReply() }
     completed = true
     drain()
   }

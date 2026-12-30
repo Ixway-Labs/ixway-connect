@@ -6,44 +6,92 @@ struct StreamObservation {
   static let limit = 64 * 1024
   private let terminal: String
   private var frame: [UInt8] = []
-  private var lineLength = 0
+  private var lineStarted = false
   private var lines = 0
   private var endsObject = false
-  private var carriageReturn = false
+  private var pendingCR = false
+  private var bareCR = false
   private var overflow = false
-  private var stopped = false
+  private var requiresHTTPEnd = false
+  private var failureField = FailureField()
+  private var failed = false
   private(set) var acceptsHTTPEnd = false
 
   init(tool: ProxyTool) {
     terminal = tool == .codex ? "response.completed" : "message_stop"
   }
 
+  /// An actual tool disconnect can stand in for EOF only at a complete
+  /// frame boundary on a fully checked stream with ordinary line endings.
+  var acceptsClientClose: Bool {
+    acceptsHTTPEnd && !requiresHTTPEnd && !pendingCR && frame.isEmpty
+  }
+
+  /// Signal a bounded terminal once, but keep scanning for a later failure.
   mutating func receive(_ data: Data) -> Bool {
-    guard !stopped else { return false }
+    guard !failed else { return false }
+    var observed = false
     for byte in data {
-      if byte == 10 {
-        let blank = lineLength == 0 || (lineLength == 1 && carriageReturn)
-        if carriageReturn && !overflow { frame.removeLast() }
-        lineLength = 0
-        carriageReturn = false
-        if blank {
-          let observed = checkFrame()
-          frame = []
-          lines = 0
-          endsObject = false
-          overflow = false
-          if stopped { return observed }
-          continue
+      if pendingCR {
+        pendingCR = false
+        if byte != 10 {
+          bareCR = true
+          _ = endLine()
+          if failed { return false }
         }
-        lines = min(3, lines + 1)
-      } else {
-        if byte != 13 && byte != 32 && byte != 9 { endsObject = byte == 125 }
-        lineLength = min(2, lineLength + 1)
-        carriageReturn = byte == 13
       }
-      if frame.count < Self.limit { frame.append(byte) } else { overflow = true }
+      switch byte {
+      case 13:
+        // Wait for a possible LF, even when it arrives in a later chunk.
+        pendingCR = true
+      case 10:
+        if endLine() { observed = true }
+        if failed { return false }
+      default:
+        if byte != 32 && byte != 9 { endsObject = byte == 125 }
+        failureField.append(byte)
+        lineStarted = true
+        append(byte)
+      }
     }
-    return false
+    return observed
+  }
+
+  /// Only the upstream's clean HTTP end resolves a final CR without lookahead.
+  mutating func finish() -> Bool {
+    if pendingCR && !failed {
+      pendingCR = false
+      bareCR = true
+      _ = endLine()
+    }
+    return acceptsHTTPEnd && frame.isEmpty
+  }
+
+  private mutating func append(_ byte: UInt8) {
+    if frame.count < Self.limit { frame.append(byte) } else { overflow = true }
+  }
+
+  private mutating func endLine() -> Bool {
+    if lineStarted {
+      if failureField.matches {
+        failed = true
+        acceptsHTTPEnd = false
+        return false
+      }
+      failureField = FailureField()
+      lineStarted = false
+      lines = min(3, lines + 1)
+      append(10)
+      return false
+    }
+    if bareCR || overflow { requiresHTTPEnd = true }
+    let observed = checkFrame()
+    frame = []
+    lines = 0
+    endsObject = false
+    bareCR = false
+    overflow = false
+    return observed
   }
 
   private mutating func checkFrame() -> Bool {
@@ -52,19 +100,14 @@ struct StreamObservation {
     var name = frame[6..<split]
     if name.first == 32 { name = name.dropFirst() }
     let event = String(decoding: name, as: UTF8.self)
-    if ["error", "response.failed", "response.incomplete"].contains(event) {
-      stopped = true
-      acceptsHTTPEnd = false
-      return false
-    }
-    guard event == terminal else { return false }
+    guard event == terminal, !acceptsHTTPEnd else { return false }
     let line = frame[(split + 1)...]
     guard line.starts(with: "data:".utf8) else { return false }
     // Responses can echo an entire answer. Never parse a clipped prefix
     // or infer an early reply from an oversized event.
     if overflow {
       acceptsHTTPEnd =
-        lines == 2 && endsObject
+        !bareCR && lines == 2 && endsObject
         && (line.starts(with: "data: {".utf8) || line.starts(with: "data:{".utf8))
       return false
     }
@@ -78,8 +121,26 @@ struct StreamObservation {
         response["error"] == nil || response["error"] is NSNull
       else { return false }
     }
-    stopped = true
     acceptsHTTPEnd = true
-    return true
+    return !bareCR
   }
+}
+
+/// Match vetoes independently of the retained frame. An error field can
+/// follow other fields or span the observation limit. Only the fixed list of
+/// possible matches survives each byte, so no extra input is buffered.
+private struct FailureField {
+  private static let fields = ["error", "response.failed", "response.incomplete"].flatMap {
+    [Array("event:\($0)".utf8), Array("event: \($0)".utf8)]
+  }
+  private var candidates = Self.fields
+  private var offset = 0
+
+  mutating func append(_ byte: UInt8) {
+    guard !candidates.isEmpty else { return }
+    candidates.removeAll { offset >= $0.count || $0[offset] != byte }
+    offset += 1
+  }
+
+  var matches: Bool { candidates.contains { $0.count == offset } }
 }
