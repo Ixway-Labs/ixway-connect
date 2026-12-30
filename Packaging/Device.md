@@ -173,8 +173,19 @@ your operator.
 - For a lost key, changed gateway, changed trust, new limits or retirement,
   stop locally. Have the original operator verify revocation and account for
   outstanding work. Verify that any unfinished pairing request was canceled.
-  Only then confirm **Remove local key**. Deleting a key cannot revoke a
-  gateway enrollment. Pairing again needs a fresh local choice and approval.
+  Reconcile unfinished work by the original attempt ID. If an outcome is
+  unknown, preserve the records and files and keep the resource unavailable.
+  Confirm **Remove local key** only after that review. Canceling or starting
+  another session clears the confirmation. The action deletes the saved
+  registration and local key. Gateway enrollment, runtime files, journals and
+  unresolved holds remain. Pairing again needs a fresh choice and approval.
+  If removal fails, the key might already be gone while the registration
+  remains. Keep sharing off. Check the saved state and confirm revocation
+  with the original operator before reviewing another removal.
+- Have a trusted local owner independently verify the exact installation,
+  completed drain and previous process shutdown before recovery. Removing
+  an owned runtime requires separate review and approval. Leave existing
+  Ollama services, unrelated models and personal tool settings alone.
 - Before replacing or removing an optional test build, stop and reconcile
   the worker. Preserve the existing runtime, user files and journal. Use
   only an independently verified compatible release authorized by your

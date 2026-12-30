@@ -11,7 +11,7 @@ struct DeviceWindow: View {
   @ViewState private var budget = DeviceBudget()
   @ViewState private var runtimeInspection = LocalRuntimeInspection()
   @ViewState private var confirmRemoval = false
-  @ViewState private var removalReviewed = false
+  @ViewState private var presentedRemoval: DeviceController.RemovalReview?
   @ViewState private var loaded = false
   @ViewState private var consent = false
   @ViewState private var inventoryConsent = false
@@ -74,19 +74,28 @@ struct DeviceWindow: View {
         model.check()
       }
     }
-    .alert("Remove this device key?", isPresented: $confirmRemoval) {
+    .onDisappear { model.reviewRemoval(false) }
+    .onChange(of: model.removalReview) { _, current in
+      if current != presentedRemoval {
+        presentedRemoval = nil
+        confirmRemoval = false
+      }
+    }
+    .alert("Remove this device key?", isPresented: $confirmRemoval, presenting: presentedRemoval) {
+      review in
       Button("Remove local key", role: .destructive) {
         Task {
-          await model.forget(revocationReviewed: removalReviewed)
-          removalReviewed = false
+          await model.forget(review: review)
           consent = false
           loaded = !model.registered
         }
       }
-      Button("Cancel", role: .cancel) {}
-    } message: {
+      Button("Cancel", role: .cancel) {
+        if model.removalReview == review { model.reviewRemoval(false) }
+      }
+    } message: { _ in
       Text(
-        "This deletes the local key and registration. The gateway enrollment and any outstanding work are separate. Pairing again will need fresh approval."
+        "This deletes the local device key and registration. Gateway enrollment, runtime files, journals and outstanding work stay in place. Pairing again needs fresh approval."
       )
     }
   }
@@ -241,9 +250,18 @@ struct DeviceWindow: View {
         }
         Toggle(
           "I verified revocation and reviewed outstanding work with the operator.",
-          isOn: $removalReviewed)
-        Button("Remove local key…", role: .destructive) { confirmRemoval = true }
-          .disabled(!removalReviewed || model.busy)
+          isOn: Binding(
+            get: { model.removalReview != nil },
+            set: { model.reviewRemoval($0) }
+          )
+        )
+        .disabled(model.busy)
+        Button("Remove local key…", role: .destructive) {
+          guard let review = model.removalReview else { return }
+          presentedRemoval = review
+          confirmRemoval = true
+        }
+        .disabled(model.removalReview == nil || model.busy)
       }.padding(6)
     }
   }

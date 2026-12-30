@@ -251,6 +251,7 @@ public enum DeviceProblem: Equatable, Sendable {
   /// Explicit local read. Restoring metadata cannot reconnect or start work.
   public func restore() async {
     guard !busy, !active else { return }
+    removalReview = nil
     busy = true
     defer { busy = false }
     resetPreview()
@@ -294,6 +295,7 @@ public enum DeviceProblem: Equatable, Sendable {
 
   public func prepare(_ budget: DeviceBudget, consent: Bool) async {
     guard !busy, !active else { return }
+    removalReview = nil
     guard consent else {
       problem = .noConsent
       return
@@ -553,6 +555,7 @@ public enum DeviceProblem: Equatable, Sendable {
   }
 
   private func close(_ reason: DeviceWithdrawal) {
+    removalReview = nil
     readings.setIdleInvalidation(nil)
     idleReview?.cancel()
     idleReview = nil
@@ -576,13 +579,40 @@ public enum DeviceProblem: Equatable, Sendable {
     resetPreview()
   }
 
-  /// A local deletion is never proof of remote revocation or terminal work.
+  /// A UI review covers one gesture for the exact saved registration. Keep the
+  /// identity private and invalidate the gesture before any asynchronous work.
+  package struct RemovalReview: Equatable, Sendable {
+    fileprivate let id = UUID()
+    fileprivate let revision: UUID
+  }
+
+  package private(set) var removalReview: RemovalReview?
+
+  package func reviewRemoval(_ reviewed: Bool) {
+    guard reviewed, !busy, !active, let record else {
+      removalReview = nil
+      return
+    }
+    removalReview = RemovalReview(revision: record.revision)
+  }
+
+  /// For callers making an immediate decision about the current record.
+  /// A deferred UI confirmation must instead present its original review.
   public func forget(revocationReviewed: Bool) async {
-    guard !busy, !active, let record else { return }
-    guard revocationReviewed else {
+    guard !busy, !active, record != nil else { return }
+    reviewRemoval(revocationReviewed)
+    guard let removalReview else {
       problem = .noConsent
       return
     }
+    await forget(review: removalReview)
+  }
+
+  /// A local deletion is never proof of remote revocation or terminal work.
+  package func forget(review: RemovalReview) async {
+    guard review == removalReview else { return }
+    removalReview = nil
+    guard !busy, !active, let record, record.revision == review.revision else { return }
     busy = true
     defer { busy = false }
     do {
