@@ -242,6 +242,7 @@ private final class Current: @unchecked Sendable {
 }
 
 @MainActor final class TestReadings {
+  var invalidateIdle: DeviceReadings.Invalidation?
   var idle = true
   var fresh = true
   var pressure = true
@@ -260,6 +261,7 @@ private final class Current: @unchecked Sendable {
 
   func input() -> DeviceReadings {
     DeviceReadings(
+      setIdleInvalidation: { self.invalidateIdle = $0 },
       inspect: { try self.snapshot($0) },
       inventory: { try $0.record(self.snapshot($1), authorityCurrent: false, reconciled: false) },
       readiness: { try self.snapshot($0, contention: $1).disclosure.availability.reason },

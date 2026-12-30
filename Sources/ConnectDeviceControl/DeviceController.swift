@@ -4,6 +4,8 @@ import Foundation
 import Observation
 
 @MainActor struct DeviceReadings {
+  typealias Invalidation = @MainActor @Sendable () -> Void
+  let setIdleInvalidation: @MainActor (Invalidation?) -> Void
   let inspect: @MainActor (OwnerPolicy) throws -> OfflinePreview
   let inventory: @MainActor (DeviceReports, OwnerPolicy) throws -> ReportBundle
   let readiness: @MainActor (OwnerPolicy, Bool?) throws -> AvailabilityReason
@@ -11,8 +13,10 @@ import Observation
   let allowsWork: @MainActor (DeviceReports, OwnerPolicy, Data, DeviceSignals) -> Bool
 
   static func local() -> Self {
-    let probe = MacPreview()
+    var invalidateIdle: Invalidation?
+    let probe = MacPreview { invalidateIdle?() }
     return Self(
+      setIdleInvalidation: { invalidateIdle = $0 },
       inspect: { try probe.inspect(policy: $0) },
       inventory: { reports, _ in
         try reports.sample(personalContention: nil, authorityCurrent: false, reconciled: false)
@@ -136,10 +140,17 @@ public enum DeviceProblem: Equatable, Sendable {
       return
     }
     do {
-      idleReview = try IdleReview(
+      let job = try IdleReview(
         plan: plan, choices: choices, handoff: handoff, link: installed, readings: readings,
         clock: idleClock)
+      idleReview = job
       problem = nil
+      // A paused handoff has no offer to interrupt. Cancel this review
+      // on delivery, even if the next reading has already recovered.
+      readings.setIdleInvalidation { [weak self, weak job] in
+        guard let self, let job, self.idleReview === job, job.unfinished else { return }
+        self.endIdleReview(EnrollmentError.unavailable)
+      }
     } catch {
       idlePlan = nil
       problem = .runtimeReview
@@ -530,6 +541,7 @@ public enum DeviceProblem: Equatable, Sendable {
   }
 
   private func close(_ reason: DeviceWithdrawal) {
+    readings.setIdleInvalidation(nil)
     idleReview?.cancel()
     idleReview = nil
     idlePlan = nil

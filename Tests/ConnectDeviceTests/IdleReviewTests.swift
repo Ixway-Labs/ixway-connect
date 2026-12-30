@@ -615,3 +615,89 @@ private func idleChoices(activate: Bool = true) -> IdleChoices {
     }
   }
 }
+
+@Test @MainActor func idleInvalidationSurvivesPressureRecoveryBetweenChecks() async throws {
+  let site = IdleSite()
+  let (scene, handoff, plan) = try await idleScenario(site)
+  let d = scene.device
+  d.queueRuntime(plan, choices: idleChoices())
+  d.check()
+  try #require(d.idleStage == .waiting && handoff.state == .paused)
+
+  scene.readings.pressure = false
+  scene.readings.invalidateIdle?()
+  scene.readings.pressure = true
+  #expect(!d.active && d.idleChoices == nil)
+  #expect(handoff.state == .stopped)
+  #expect(site.stopped.last == .stopped)
+  scene.readings.idle = true
+  d.check()
+  #expect(d.idleStage == nil)
+  #expect(await scene.gateway.exchanges.count == 1)
+  #expect(await !scene.child.operations.contains("preview"))
+  d.stop()
+}
+
+@Test @MainActor func idleInvalidationFencesDelayedInstallationAndBindPause() async throws {
+  for action in ["apply", "pause"] {
+    let site = IdleSite()
+    site.revokeOnPause()
+    let (scene, handoff, plan) = try await idleScenario(site)
+    let d = scene.device
+    await scene.child.delayNext(action)
+    d.queueRuntime(plan, choices: idleChoices())
+    scene.readings.idle = true
+    d.check()
+    if action == "pause" {
+      try await scene.waitFor { site.pending != nil }
+      _ = try await approveBoot(site, scene, handoff, plan)
+    }
+    try await scene.waitFor { await scene.child.waiting }
+    #expect(handoff.state == .paused)
+    #expect(!site.stopped.contains(.paused))
+
+    // A pressure excursion during apply or a wake at the pause barrier
+    // invalidates the review even if the next sample looks safe.
+    if action == "apply" { scene.readings.pressure = false }
+    scene.readings.invalidateIdle?()
+    scene.readings.pressure = true
+    #expect(!d.active && d.idleStage == nil)
+    #expect(handoff.state == .stopped)
+    #expect(!handoff.currentSession(receipt: handoff.session.receipt))
+    #expect(site.stopped.last == .stopped)
+    if action == "apply" { #expect(d.problem == .runtimeUnknown) }
+    await scene.child.release()
+    await Task.yield()
+    d.check()
+    let operations = await scene.child.operations
+    #expect(!operations.contains(action == "apply" ? "load" : "resume"))
+    #expect(!d.active)
+    #expect(site.publications.isEmpty)
+    d.stop()
+  }
+}
+
+@Test @MainActor func idleInvalidationCannotCancelAReplacementReview() async throws {
+  let (scene, first, plan) = try await idleScenario(IdleSite())
+  let d = scene.device
+  d.queueRuntime(plan, choices: idleChoices())
+  let late = try #require(scene.readings.invalidateIdle)
+  d.stop()
+  #expect(scene.readings.invalidateIdle == nil)
+
+  let next = try await scene.pair()
+  try #require(next.attempt != first.attempt)
+  d.publish(consent: true)
+  try await scene.waitFor { d.inventoryDelivery != .pending }
+  d.describeRuntime()
+  d.queueRuntime(try #require(d.idlePlan), choices: idleChoices())
+  try #require(d.idleStage == .waiting)
+  late()
+  d.check()
+  #expect(d.active && d.idleStage == .waiting)
+  #expect(next.state == .paused)
+  #expect(await !scene.child.operations.contains("preview"))
+  scene.readings.invalidateIdle?()
+  #expect(!d.active && next.state == .stopped)
+  d.stop()
+}
