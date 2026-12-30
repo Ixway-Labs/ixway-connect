@@ -12,6 +12,9 @@ defmodule IxwayWorker.Control.Runtime do
   alias IxwayWorker.Controller.Admission
 
   @refused {:error, :refused}
+  # Leave time within the 25 s control request for final authority checks.
+  @bind_ms 22_000
+  @registration_ms 6_000
   @derive {Inspect, only: []}
   defstruct [:owner, :table, :worker, :host, :cfg]
   @opaque t :: %__MODULE__{}
@@ -242,6 +245,11 @@ defmodule IxwayWorker.Control.Runtime do
   end
 
   defp dispatch("bind", body, h, receipt, %{phase: :loaded} = ctx) when map_size(body) == 0 do
+    worker = h.worker
+    revision = Admission.revision(worker)
+    [{:session, ^receipt, _, expires}] = :ets.lookup(h.table, :session)
+    deadline = min(expires, mono() + @bind_ms)
+
     with {:ok, decision} <- review(h, receipt, :bind, ctx),
          true <- Policy.binding?(ctx, decision, receipt),
          :ok <- observed(h, ctx),
@@ -249,7 +257,18 @@ defmodule IxwayWorker.Control.Runtime do
          true <- Policy.witnessed?(h.host, h.cfg, receipt, bound),
          true <- put(h, bound),
          true <- current?(h, receipt),
-         :ok <- Controller.connect(h.worker, receipt, bound.identity, bound.owner_epoch) do
+         true <- Admission.valid?(worker, revision),
+         :ok <-
+           before_deadline(deadline, fn ->
+             Controller.connect(worker, receipt, bound.identity, bound.owner_epoch)
+           end),
+         :ok <-
+           before_deadline(min(deadline, mono() + @registration_ms), fn ->
+             wait_for_pair(worker, revision)
+           end),
+         true <- current?(h, receipt),
+         true <- Policy.witnessed?(h.host, h.cfg, receipt, bound),
+         true <- Admission.valid?(worker, revision) and mono() < deadline do
       {:ok, %{}, bound}
     end
   end
@@ -276,6 +295,56 @@ defmodule IxwayWorker.Control.Runtime do
   end
 
   defp dispatch(_, _, _, _, _), do: @refused
+
+  # Starting the dialer is asynchronous. Only a registered control/data
+  # pair can produce connected?: true. Never use an availability report
+  # as a probe or let a withdrawal during setup count as a successful bind.
+  defp wait_for_pair(worker, revision) do
+    with true <- Admission.valid?(worker, revision),
+         {:ok, %{available?: false, fresh?: false, held?: false, status_only?: false} = state} <-
+           Controller.status(worker) do
+      case state do
+        %{connected?: true, reason: :paused, next_step: :manual_resume} ->
+          :ok
+
+        %{connected?: false, reason: :offline} ->
+          Process.sleep(100)
+          wait_for_pair(worker, revision)
+
+        _ ->
+          @refused
+      end
+    else
+      _ -> @refused
+    end
+  end
+
+  # The controller keeps servicing consent and connection events while
+  # the pipe owner waits. Its existing call timeouts may exceed our
+  # remaining budget. Never accept a late reply, even on a timeout race.
+  defp before_deadline(deadline, fun) do
+    if mono() < deadline do
+      task =
+        Task.async(fn ->
+          Process.flag(:sensitive, true)
+          fun.()
+        end)
+
+      case Task.yield(task, max(0, deadline - mono())) do
+        {:ok, :ok} ->
+          if mono() < deadline, do: :ok, else: @refused
+
+        nil ->
+          Task.shutdown(task, :brutal_kill)
+          @refused
+
+        _ ->
+          @refused
+      end
+    else
+      @refused
+    end
+  end
 
   defp observed(h, %{phase: phase, runtime_boot_id: boot, resident_bytes: size, plan_sha256: sha}) do
     with {:ok, %{phase: ^phase, runtime_boot_id: ^boot, resident_bytes: ^size, sha256: ^sha}} <-

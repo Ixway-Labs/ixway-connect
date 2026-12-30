@@ -518,4 +518,223 @@ defmodule IxwayWorker.Control.HostTest do
     refute Runtime.current?(h, receipt)
     :ok = Runtime.stop(h)
   end
+
+  # Exercise the real control, channel, transport and Tether pair without
+  # starting an engine. The synthetic loaded attachment cannot run a turn.
+  defmodule Loaded do
+    use GenServer, restart: :temporary
+    def start_link(state), do: GenServer.start_link(__MODULE__, state)
+    @impl true
+    def init(state), do: {:ok, state}
+    @impl true
+    def handle_call(op, _, state) when op in [:doctor, :status],
+      do: {:reply, {:ok, state}, state}
+
+    def handle_call({:bind, id}, _, %{identity: id} = state),
+      do: {:reply, :ok, %{state | phase: :bound}}
+
+    def handle_call(:disconnect, _, state), do: {:reply, :ok, state}
+    def handle_call(_, _, state), do: {:reply, {:error, :disabled}, state}
+  end
+
+  defmodule Endpoint do
+    @behaviour Tether.Handler
+    @impl true
+    def handle_call("bind", %{assigns: {observer, role, token}}) do
+      send(observer, {:register, role, self()})
+
+      receive do
+        :confirm -> {"ready", token}
+        :refuse -> "refused"
+      after
+        2200 -> "refused"
+      end
+    end
+
+    def handle_call(_, %{assigns: {observer, _, _}}) do
+      send(observer, :unexpected_publication)
+      "refused"
+    end
+  end
+
+  defp dial(c, lifetime \\ 60_000) do
+    observer = self()
+    gateway = Authority.issue(c.ca, "gateway", :server, days: 1)
+
+    listener =
+      start_supervised!(
+        {Tether.Listener,
+         [
+           ip: {127, 0, 0, 1},
+           port: 0,
+           protocol: "ixway.inference-device",
+           versions: [2],
+           transport: :tls,
+           identity: fn -> gateway end,
+           hello: %{"installation_id" => @installation, "offer" => Wire.offer()},
+           authenticate: fn %{"role" => role, "receipt" => receipt}, %{certificate: der} ->
+             if receipt["channel_sha256"] === Authority.fingerprint(der),
+               do: {:ok, role, {observer, role, :crypto.strong_rand_bytes(16)}},
+               else: {:error, :refused}
+           end,
+           handler: Endpoint
+         ]}
+      )
+
+    site =
+      Keyword.merge(c.profile.channel,
+        port: Tether.address(listener),
+        server: "gateway",
+        server_sha256: Authority.fingerprint(gateway.certificate)
+      )
+
+    profile = %{c.profile | channel: site}
+    digest = Input.digest(profile)
+
+    Agent.update(Local, fn records ->
+      Map.new(records, fn
+        {:profile, _} -> {:profile, profile}
+        {key, %{profile_sha256: _} = value} -> {key, %{value | profile_sha256: digest}}
+        pair -> pair
+      end)
+    end)
+
+    loaded = %{
+      phase: :loaded,
+      runtime_boot_id: c.ctx.runtime_boot_id,
+      identity: c.id,
+      resident_bytes: c.ctx.resident_bytes,
+      sha256: c.ctx.plan_sha256,
+      engine_port: profile.runtime.port
+    }
+
+    attachment = start_supervised!({Loaded, loaded})
+
+    task =
+      Task.async(fn ->
+        {:ok, host} = Host.for_release(Local)
+        {:ok, h} = Runtime.start_for_test(site, host)
+
+        try do
+          {:ok, point} = Runtime.public_key(h)
+
+          {:ok, _} =
+            Runtime.certification(h, Base.url_encode64(<<1::256>>, padding: false), @other)
+
+          {:ok, leaf} =
+            Runtime.install(h, Authority.certify(c.ca, "worker", point, :client, days: 1))
+
+          receipt = %{c.receipt | "channel_sha256" => leaf, "expires_at_ms" => now() + lifetime}
+          Local.change(:session, receipt)
+          for key <- [:plan, :approval, :custody], do: Local.change(key, %{receipt: receipt})
+          :ok = Runtime.accept(h, receipt)
+          # Supply only the synthetic loaded state. Real bind, membership,
+          # local review, recovery gate and journal checks remain in place.
+          {:ok, opts} = Host.review(host, receipt, :preview, %{phase: :active})
+          plan = Plan.describe(Map.new(opts))
+
+          :sys.replace_state(h.worker.pid, fn state ->
+            %{state | runtime: attachment, plan: plan}
+          end)
+
+          :ets.insert(h.table, {:context, %{c.ctx | phase: :loaded}})
+          send(observer, {:controller, h.worker})
+          result = Runtime.operation(h, "bind", %{})
+          send(observer, {:bound, result})
+
+          receive do
+            :finish -> :ok
+          after
+            4000 -> :ok
+          end
+        after
+          Runtime.stop(h)
+        end
+      end)
+
+    assert_receive {:controller, worker}, 2000
+    assert_receive {:register, first, peer}, 2000
+    send(peer, :confirm)
+    assert_receive {:register, second, pending}, 2000
+    assert Enum.sort([first, second]) == ~w(control data)
+    refute_receive {:bound, _}, 60
+    {task, worker, pending}
+  end
+
+  test "bind waits for both authenticated roles and grants no availability", c do
+    {task, worker, pending} = dial(c)
+    # The first local pair lookup may time out while the handler is blocked.
+    refute_receive {:bound, _}, 1050
+    send(pending, :confirm)
+    assert_receive {:bound, {:ok, %{}}}, 2000
+
+    assert {:ok,
+            %{
+              connected?: true,
+              available?: false,
+              fresh?: false,
+              held?: false,
+              status_only?: false,
+              reason: :paused
+            }} = IxwayWorker.Controller.status(worker)
+
+    assert {:ok, []} == IxwayWorker.Controller.holds(worker)
+    refute_received :unexpected_publication
+    send(task.pid, :finish)
+    Task.await(task)
+  end
+
+  defp refused(task, worker) do
+    assert_receive {:bound, @denied}, 3500
+    assert IxwayWorker.Controller.Admission.retired?(worker)
+    assert {:ok, []} == IxwayWorker.Controller.holds(worker)
+    refute_received :unexpected_publication
+    send(task.pid, :finish)
+    Task.await(task)
+  end
+
+  test "a refused role never substitutes a connection for a registered pair", c do
+    {task, worker, pending} = dial(c, 1500)
+    send(pending, :refuse)
+    refused(task, worker)
+  end
+
+  test "the receipt deadline bounds a blocked registration", c do
+    {task, worker, pending} = dial(c, 900)
+    refused(task, worker)
+    send(pending, :confirm)
+    refute_received {:bound, {:ok, _}}
+  end
+
+  test "pause fences a bind even when both roles subsequently register", c do
+    {task, worker, pending} = dial(c)
+    assert :ok = IxwayWorker.Controller.withdraw(worker, :paused)
+    send(pending, :confirm)
+    refused(task, worker)
+  end
+
+  test "withdrawn owner consent prevents a late successful bind", c do
+    {task, worker, pending} = dial(c)
+    Local.change(:owner, %{consent: false})
+    send(pending, :confirm)
+    refused(task, worker)
+  end
+
+  test "registration cannot overrule a changed capacity decision", c do
+    {task, worker, pending} = dial(c)
+    Local.change(:capacity, %{reason: :pressure, normal_pressure: false})
+    send(pending, :confirm)
+    refused(task, worker)
+  end
+
+  test "losing the control owner during registration leaves the worker closed", c do
+    {task, worker, pending} = dial(c)
+    monitor = Process.monitor(worker.pid)
+    Task.shutdown(task, :brutal_kill)
+    send(pending, :confirm)
+    assert_receive {:DOWN, ^monitor, :process, _, _}, 3500
+    refute_received {:bound, {:ok, _}}
+    refute_received :unexpected_publication
+    assert {:ok, c.head} == Journal.inspect_head(c.profile.journal_dir)
+  end
 end
