@@ -243,6 +243,7 @@ public actor AccessAgent {
         try await stop()
       case .review(let ids):
         review = nil
+        try await requireGrant(vault)
         review = (UUID(), try settings.preview(try tools(ids), proxy: proxy), .now + .seconds(300))
       case .apply(let id):
         guard let pending = review, id == pending.id, .now < pending.expires else {
@@ -250,7 +251,9 @@ public actor AccessAgent {
         }
         review = nil
         // Recheck current membership and model scope just before writing.
+        try await requireGrant(vault)
         try await diagnose()
+        try await requireGrant(vault)
         guard .now < pending.expires else { throw ConnectionIssue.invalidReview }
         try settings.apply(pending.plan, proxy: proxy)
         await vault.resetResponses(pending.plan.rows.map(\.tool))
@@ -467,6 +470,13 @@ public actor AccessAgent {
     else { throw ConnectionIssue.keychain }
   }
 
+  // Tool access can end while a review is open or a network check is in flight.
+  // Expiry of the shorter, renewable credential does not end the grant.
+  private func requireGrant(_ vault: GrantVault) async throws {
+    guard let grant = try await vault.load() else { throw ConnectionIssue.stale }
+    guard grant.grantExpires > Date() else { throw ConnectionIssue.expired }
+  }
+
   private func diagnose() async throws {
     guard let binding = account, let proxy else { throw ConnectionIssue.stale }
     do {
@@ -529,19 +539,22 @@ public actor AccessAgent {
           remoteEndpoint: manual.endpoint, instructions: manual.instructions,
           lastResponse: responses[tool])
       }
-      if let review, review.expires > .now {
-        view.reviewID = review.id
-        view.review = review.plan.rows.map { row in
-          ReviewRow(
-            id: row.tool.rawValue, file: row.path, endpoint: row.endpoint, notices: row.notices)
-        }
-      }
       if let grant = try await vault.load() {
         view.expires = grant.expires
         view.grantExpires = grant.grantExpires
         view.traces = grant.traceToken != nil
-        if grant.grantExpires <= Date() && !view.recovery { view.issue = .expired }
+        if grant.grantExpires <= Date() {
+          review = nil
+          if !view.recovery && view.issue == nil { view.issue = .expired }
+        } else if let review, review.expires > .now {
+          view.reviewID = review.id
+          view.review = review.plan.rows.map { row in
+            ReviewRow(
+              id: row.tool.rawValue, file: row.path, endpoint: row.endpoint, notices: row.notices)
+          }
+        }
       } else {
+        review = nil
         view.revoked = binding.revocationConfirmed == true
         view.credentialMissing = !view.revoked
         if !view.revoked && !view.recovery && view.issue == nil { view.issue = .stale }

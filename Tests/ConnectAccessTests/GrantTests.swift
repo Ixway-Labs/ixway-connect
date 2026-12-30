@@ -415,6 +415,45 @@ private struct RemovalFixture {
   func close() { try? FileManager.default.removeItem(at: home) }
 }
 
+@Test(arguments: [false, true])
+func toolReviewsEndWithTheGrant(missing: Bool) async throws {
+  let fixture = try await RemovalFixture()
+  defer { fixture.close() }
+  let agent = await fixture.reopen()
+  let started = await agent.perform(.start)
+  try #require(started.port != nil)
+  let preview = await agent.perform(.review(["codex"]))
+  let reviewID = try #require(preview.reviewID)
+  let slot = fixture.saved.slot
+  let bytes = try #require(try fixture.store.read(slot))
+  if missing {
+    try fixture.store.remove(slot)
+  } else {
+    let base = try JSONDecoder().decode(Grant.self, from: bytes)
+    let past = Int64(Date().timeIntervalSince1970) - 60
+    let expired = Grant(
+      issuer: base.issuer, projectID: base.projectID, projectName: base.projectName,
+      expiresAt: past, grantExpiresAt: past, refreshToken: base.refreshToken,
+      traceToken: nil, tools: base.tools)
+    try fixture.store.write(JSONEncoder().encode(expired), for: slot)
+  }
+  let inspected = await agent.perform(.inspect)
+  #expect(inspected.reviewID == nil && inspected.review.isEmpty)
+  let stale = await agent.perform(.apply(reviewID))
+  #expect(stale.issue == .invalidReview)
+  #expect(inspected.issue == (missing ? .stale : .expired))
+  let refused = await agent.perform(.review(["codex"]))
+  #expect(refused.reviewID == nil && refused.review.isEmpty)
+  #expect(refused.issue == (missing ? .stale : .expired))
+  let restored = await agent.perform(.restore(["codex"]))
+  #expect(restored.tools.allSatisfy { !$0.configured })
+  #expect(!FileManager.default.fileExists(atPath: fixture.home.path + "/.codex/config.toml"))
+  let stopped = await agent.perform(.stop)
+  #expect(stopped.port == nil)
+  let forgotten = await agent.perform(.forget)
+  #expect(forgotten.canUnregister)
+}
+
 @Test(arguments: [0, 1, 2])
 func failedLocalDeletionRemainsPendingUntilExplicitRetry(step: Int) async throws {
   let fixture = try await RemovalFixture()
