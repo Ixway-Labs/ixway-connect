@@ -4,6 +4,14 @@ import SwiftUI
 
 extension Dashboard {
   @ViewBuilder var messages: some View {
+    if access.unconfirmedSignIn == true && (access.issue != .uncertain || model.serviceError != nil)
+    {
+      Label(
+        "An earlier sign-in may still be active at the gateway. Check Personal connections in your browser and revoke any unused access.",
+        systemImage: "exclamationmark.triangle"
+      )
+      .padding(12).background(Color.orange.opacity(0.13), in: RoundedRectangle(cornerRadius: 10))
+    }
     if let problem = model.serviceError ?? access.issue?.message {
       Label(problem, systemImage: "exclamationmark.triangle")
         .padding(12).background(Color.orange.opacity(0.13), in: RoundedRectangle(cornerRadius: 10))

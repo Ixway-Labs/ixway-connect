@@ -147,7 +147,10 @@ struct Dashboard: View {
     if access.operationPending { return "Checking last action" }
     if access.awaitingBrowser { return "Waiting for browser" }
     if access.issue == .removalPending { return "Removal pending" }
-    if access.project == nil { return "Service on" }
+    if access.project == nil {
+      return access.unconfirmedSignIn == true || access.issue == .uncertain
+        ? "Check access" : "Service on"
+    }
     if access.revoked { return "Access revoked" }
     if access.credentialMissing { return "Credential missing" }
     if access.issue == .expired { return "Access expired" }

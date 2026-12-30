@@ -74,3 +74,18 @@ import Testing
   #expect(Dashboard(model: model).status == "Removal pending")
   #expect(!model.view.revoked && !model.view.canUnregister)
 }
+
+@MainActor @Test func failedSignInCanLeaveAnUnconfirmedRemoteGrant() throws {
+  let model = AccessModel()
+  model.registered = true
+  model.view = AccessView(issue: .uncertain)
+  #expect(Dashboard(model: model).status == "Check access")
+  model.view.issue = .removalPending
+  model.view.unconfirmedSignIn = true
+  #expect(Dashboard(model: model).status == "Removal pending")
+  model.view.issue = nil
+  let bytes = try JSONEncoder().encode(model.view)
+  model.view = try JSONDecoder().decode(AccessView.self, from: bytes)
+  #expect(model.view.unconfirmedSignIn == true && !model.view.revoked)
+  #expect(Dashboard(model: model).status == "Check access")
+}

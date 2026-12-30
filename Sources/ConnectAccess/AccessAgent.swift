@@ -43,33 +43,47 @@ struct Binding: Codable, Sendable, Equatable {
 /// A pending local deletion replaces the account pointer. It carries no
 /// credential or grant authority and cannot decode as a resumable account.
 struct LocalRemoval: Sendable {
-  private static let kind = "ixway.connect.local-removal.v1"
+  enum Kind: String {
+    case local = "ixway.connect.local-removal.v1"
+    case provisional = "ixway.connect.incomplete-sign-in.v1"
+  }
+  let kind: Kind
   let slot: UUID
   let localID: UUID
 
-  init(_ binding: Binding) {
+  init(_ binding: Binding, kind: Kind = .local) {
+    self.kind = kind
     slot = binding.slot
     localID = binding.localID
   }
 
   init?(_ bytes: Data) {
     let fields = String(decoding: bytes, as: UTF8.self).components(separatedBy: " ")
-    guard fields.count == 3, fields[0] == Self.kind,
+    guard fields.count == 3, let kind = Kind(rawValue: fields[0]),
       let slot = UUID(uuidString: fields[1]), let localID = UUID(uuidString: fields[2]),
       slot != localID, slot != Binding.index, localID != Binding.index
     else { return nil }
+    self.kind = kind
     self.slot = slot
     self.localID = localID
     guard bytes == data else { return nil }
   }
 
-  var data: Data { Data("\(Self.kind) \(slot.uuidString) \(localID.uuidString)".utf8) }
+  var data: Data { Data("\(kind.rawValue) \(slot.uuidString) \(localID.uuidString)".utf8) }
 
-  func finish(in store: any AccessSecretStore, grantRemoved: Bool = false) throws {
+  func requireCurrent(in store: any AccessSecretStore) throws {
+    guard try store.read(Binding.index) == data else { throw ConnectionIssue.keychain }
+  }
+
+  func finish(
+    in store: any AccessSecretStore, grantRemoved: Bool = false, keepMarker: Bool = false
+  ) throws {
     // A restart has no live vault. Repeating a deletion is safe, but only
     // while the exact original marker is still the current account pointer.
-    for id in grantRemoved ? [localID, Binding.index] : [slot, localID, Binding.index] {
-      guard try store.read(Binding.index) == data else { throw ConnectionIssue.keychain }
+    var ids = grantRemoved ? [localID] : [slot, localID]
+    if !keepMarker { ids.append(Binding.index) }
+    for id in ids {
+      try requireCurrent(in: store)
       try store.remove(id)
     }
   }
@@ -113,6 +127,7 @@ public actor AccessAgent {
   private let environment: [String: String]
   private let projectDirectory: URL?
   private let trust: Data?
+  private let signInIssuer: (any Issuer)?
   private var callback: Callback?
   private var browser: BrowserGrant?
   private var pendingOrigin: String?
@@ -121,6 +136,7 @@ public actor AccessAgent {
   private var gateway = GatewayReachability()
   private var account: Binding?
   private var removal: LocalRemoval?
+  private var unconfirmedSignIn: Bool?
   private var vault: GrantVault?
   private var proxy: LoopbackProxy?
   private var settings: ToolConfigurations?
@@ -134,13 +150,14 @@ public actor AccessAgent {
 
   init(
     secrets: any AccessSecretStore, home: URL, environment: [String: String],
-    projectDirectory: URL? = nil, trust: Data? = nil
+    projectDirectory: URL? = nil, trust: Data? = nil, signInIssuer: (any Issuer)? = nil
   ) {
     self.store = secrets
     self.home = home
     self.environment = environment
     self.projectDirectory = projectDirectory
     self.trust = trust
+    self.signInIssuer = signInIssuer
   }
 
   public func restoreSession() async {
@@ -153,6 +170,7 @@ public actor AccessAgent {
       guard let data = try store.read(Binding.index) else { return }
       if let pending = LocalRemoval(data) {
         removal = pending
+        if pending.kind == .provisional { unconfirmedSignIn = true }
         return
       }
       let saved = try JSONDecoder().decode(Binding.self, from: data)
@@ -288,7 +306,8 @@ public actor AccessAgent {
     }
     guard browser == nil else { throw ConnectionIssue.busy }
     let challenge = try BrowserGrant(origin: origin)
-    let api = try Gateway(origin: origin, trustAnchor: trust)
+    let api: any Issuer = try signInIssuer ?? Gateway(origin: origin, trustAnchor: trust)
+    guard api.origin == origin else { throw ConnectionIssue.origin }
     try await BrowserGrant.discover(api)
     let listener = try Callback(challenge) { [weak self] result, port in
       Task { await self?.finish(challenge, result: result, port: port, api: api) }
@@ -301,7 +320,7 @@ public actor AccessAgent {
   }
 
   private func finish(
-    _ challenge: BrowserGrant, result: BrowserGrant.Result?, port: UInt16, api: Gateway
+    _ challenge: BrowserGrant, result: BrowserGrant.Result?, port: UInt16, api: any Issuer
   ) async {
     guard browser?.state == challenge.state else { return }
     callback = nil
@@ -319,27 +338,58 @@ public actor AccessAgent {
         do { grant = try await challenge.exchange(code, port: port, api: api) } catch let error
           as ConnectionIssue
         { throw error } catch { throw ConnectionIssue.uncertain }
-        let binding = try Binding(grant)
-        do {
-          try store.write(JSONEncoder().encode(grant), for: binding.slot)
-          try attach(binding, create: true)
-          try binding.save(to: store)
-        } catch {
-          clear()
-          try? store.remove(binding.localID)
-          try? store.remove(binding.slot)
-          // A server-side grant can exist even after the local write fails.
-          do { try await grant.revoke(api) } catch {
-            issue = .uncertain
-            return
-          }
-          throw ConnectionIssue.keychain
+        do { try install(grant) } catch {
+          issue = await abandon(grant, api: api)
+          return
         }
         pendingOrigin = nil
         gateway.record(true)
         try await start()
-      } catch { issue = problem(error) }
+      } catch {
+        issue = problem(error)
+        if issue == .uncertain { unconfirmedSignIn = true }
+      }
     }
+  }
+
+  private func install(_ grant: Grant) throws {
+    // The exchange suspended the actor. Accept only the empty account slot
+    // that began this sign-in. Never borrow or overwrite existing keys.
+    let binding = try Binding(grant)
+    _ = try binding.scope()
+    guard try store.read(binding.slot) == nil, try store.read(binding.localID) == nil,
+      try store.read(Binding.index) == nil
+    else { throw ConnectionIssue.keychain }
+
+    // An interrupted install can only be removed. Promote the pointer to a
+    // resumable binding after both independent Keychain writes succeed.
+    let pending = LocalRemoval(binding, kind: .provisional)
+    try store.write(pending.data, for: Binding.index)
+    removal = pending
+    try pending.requireCurrent(in: store)
+    try store.write(JSONEncoder().encode(grant), for: binding.slot)
+    try pending.requireCurrent(in: store)
+    try attach(binding, create: true)
+    try pending.requireCurrent(in: store)
+    try binding.save(to: store)
+    removal = nil
+  }
+
+  private func abandon(_ grant: Grant, api: any Issuer) async -> ConnectionIssue {
+    clear()
+    var withdrawn = false
+    do {
+      try await grant.revoke(api)
+      withdrawn = true
+    } catch { unconfirmedSignIn = true }
+
+    if let removal {
+      // Even an uncertain withdrawal should discard the local secrets. Keep
+      // the warning across a restart until explicit local cleanup.
+      do { try removal.finish(in: store, keepMarker: !withdrawn) } catch { return .keychain }
+      if withdrawn { self.removal = nil }
+    }
+    return withdrawn ? .keychain : .uncertain
   }
 
   private func start() async throws {
@@ -438,6 +488,7 @@ public actor AccessAgent {
 
   private func snapshot() async -> AccessView {
     var view = AccessView(issue: issue)
+    view.unconfirmedSignIn = unconfirmedSignIn
     view.awaitingBrowser = browser != nil
     view.origin = pendingOrigin
     guard let binding = account, let settings, let vault, let proxy else {

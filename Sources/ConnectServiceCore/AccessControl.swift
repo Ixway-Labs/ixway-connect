@@ -108,6 +108,8 @@ public struct AccessView: Codable, Sendable {
   public package(set) var tools: [ToolSummary] = []
   public package(set) var reviewID: UUID?
   public package(set) var review: [ReviewRow] = []
+  /// A failed sign-in may have issued a grant even if local cleanup succeeded.
+  public package(set) var unconfirmedSignIn: Bool?
   public package(set) var revoked = false
   public package(set) var credentialMissing = false
   public package(set) var canUnregister = false

@@ -488,15 +488,16 @@ func failedLocalDeletionRemainsPendingUntilExplicitRetry(step: Int) async throws
 }
 
 @Test func localRemovalRejectsUnexpectedFormatOrAliasedKeys() throws {
-  let label = "ixway.connect.local-removal.v1"
-  let id = UUID().uuidString
-  let index = Binding.index.uuidString
-  for marker in [
-    "\(label) \(id) \(id)", "\(label) \(index) \(id)", "\(label) \(id) \(index)",
-    "\(label) \(id) missing", "ixway.connect.local-removal.v2 \(id) \(UUID().uuidString)",
-    "other \(id) \(UUID().uuidString)", "\(label) \(id) \(UUID().uuidString) extra",
-  ] {
-    #expect(LocalRemoval(Data(marker.utf8)) == nil)
+  for label in ["ixway.connect.local-removal.v1", "ixway.connect.incomplete-sign-in.v1"] {
+    let id = UUID().uuidString
+    let index = Binding.index.uuidString
+    for marker in [
+      "\(label) \(id) \(id)", "\(label) \(index) \(id)", "\(label) \(id) \(index)",
+      "\(label) \(id) missing", "ixway.connect.local-removal.v2 \(id) \(UUID().uuidString)",
+      "other \(id) \(UUID().uuidString)", "\(label) \(id) \(UUID().uuidString) extra",
+    ] {
+      #expect(LocalRemoval(Data(marker.utf8)) == nil)
+    }
   }
 }
 
@@ -541,4 +542,221 @@ func failedLocalDeletionRemainsPendingUntilExplicitRetry(step: Int) async throws
   let removed = await agent.perform(.forget)
   #expect(removed.canUnregister && !removed.revoked)
   #expect(try fixture.store.read(fixture.saved.localID) == nil)
+}
+
+private final class EnrollmentStore: AccessSecretStore, @unchecked Sendable {
+  private let lock = NSLock()
+  private var values: [UUID: Data]
+  private var saved: [[UUID: Data]] = []
+  private let rejectWrite: Int?
+  private let rejectRemoval: Bool
+
+  init(_ values: [UUID: Data] = [:], rejectWrite: Int? = nil, rejectRemoval: Bool = false) {
+    self.values = values
+    self.rejectWrite = rejectWrite
+    self.rejectRemoval = rejectRemoval
+  }
+
+  var snapshots: [[UUID: Data]] { lock.withLock { saved } }
+  var remaining: Int { lock.withLock { values.count } }
+
+  func read(_ id: UUID) -> Data? { lock.withLock { values[id] } }
+
+  func write(_ value: Data, for id: UUID) throws {
+    try lock.withLock {
+      guard saved.count != rejectWrite else { throw ConnectionIssue.keychain }
+      values[id] = value
+      saved.append(values)
+    }
+  }
+
+  func remove(_ id: UUID) throws {
+    guard !rejectRemoval else { throw ConnectionIssue.keychain }
+    _ = lock.withLock { values.removeValue(forKey: id) }
+  }
+}
+
+private struct SignInIssuer: Issuer {
+  let origin = "https://gateway.example"
+  let server: Server
+  var loseRevocation = false
+  var afterExchange: @Sendable () throws -> Void = {}
+
+  func fetch(_ path: String, body: Data?) async throws -> (Int, Data) {
+    let response = try await server.fetch(path, body: body)
+    if path == BrowserGrant.token { try afterExchange() }
+    if path == BrowserGrant.revoke && loseRevocation { throw ConnectionIssue.unavailable }
+    return response
+  }
+}
+
+private struct SignInFixture {
+  let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+  let agent: AccessAgent
+
+  init(_ store: EnrollmentStore, _ issuer: SignInIssuer) throws {
+    try FileManager.default.createDirectory(
+      at: home, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+    agent = AccessAgent(secrets: store, home: home, environment: [:], signInIssuer: issuer)
+  }
+
+  func close() { try? FileManager.default.removeItem(at: home) }
+
+  // Use the real callback listener. The HTTPS issuer is in memory.
+  func approve() async throws -> AccessView {
+    let waiting = await agent.perform(.signIn(origin))
+    let url = try #require(waiting.browserURL)
+    let items = try #require(URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems)
+    let redirect = try #require(items.first { $0.name == "redirect_uri" }?.value)
+    let state = try #require(items.first { $0.name == "state" }?.value)
+    var request = try #require(URLComponents(string: redirect))
+    try #require(request.scheme == "http" && request.host == "127.0.0.1")
+    request.queryItems = [
+      URLQueryItem(name: "iss", value: origin), URLQueryItem(name: "state", value: state),
+      URLQueryItem(name: "code", value: sampleCode),
+    ]
+    let config = URLSessionConfiguration.ephemeral
+    config.connectionProxyDictionary = [:]
+    config.urlCredentialStorage = nil
+    config.httpCookieStorage = nil
+    config.timeoutIntervalForRequest = 3
+    let client = URLSession(configuration: config)
+    defer { client.invalidateAndCancel() }
+    let (_, response) = try await client.data(from: #require(request.url))
+    try #require((response as? HTTPURLResponse)?.statusCode == 200)
+    for _ in 0..<200 {
+      let result = await agent.perform(.inspect)
+      if !result.awaitingBrowser && !result.operationPending { return result }
+      try await Task.sleep(for: .milliseconds(10))
+    }
+    throw ConnectionIssue.interrupted
+  }
+}
+
+@Test func onlyCompletedSignInCanResumeAfterRestart() async throws {
+  let store = EnrollmentStore()
+  let issuer = SignInIssuer(server: Server())
+  let fixture = try SignInFixture(store, issuer)
+  defer { fixture.close() }
+  let signedIn = try await fixture.approve()
+  let states = store.snapshots
+  _ = await fixture.agent.perform(.stop)
+  #expect(signedIn.projectID == project && signedIn.issue == nil && signedIn.port != nil)
+  #expect(signedIn.unconfirmedSignIn == nil)
+  #expect(await issuer.server.calls == 1)
+  try #require(states.count == 4)
+  for (index, state) in states.dropLast().enumerated() {
+    let pending = try #require(state[Binding.index].flatMap(LocalRemoval.init))
+    #expect(state.count == index + 1)
+    #expect((state[pending.slot] != nil) == (index >= 1))
+    #expect((state[pending.localID] != nil) == (index == 2))
+    let copy = EnrollmentStore(state)
+    let reopened = AccessAgent(secrets: copy, home: fixture.home, environment: [:])
+    let status = await reopened.perform(.retrySession)
+    #expect(status.issue == .removalPending && !status.canUnregister && !status.revoked)
+    #expect(status.project == nil && status.port == nil && !status.recovery)
+    #expect(status.unconfirmedSignIn == true)
+    for command in [AccessCommand.start, .rotate, .revoke, .signIn(origin)] {
+      #expect(await reopened.perform(command).issue == .removalPending)
+    }
+    let cleared = await reopened.perform(.forget)
+    #expect(cleared.canUnregister && !cleared.revoked && copy.remaining == 0)
+  }
+  let complete = try #require(states.last)
+  let reopened = AccessAgent(
+    secrets: EnrollmentStore(complete), home: fixture.home, environment: [:])
+  let restored = await reopened.perform(.retrySession)
+  _ = await reopened.perform(.stop)
+  #expect(restored.projectID == project && restored.port != nil && restored.issue == nil)
+  #expect(await issuer.server.calls == 1)
+}
+
+@Test(arguments: [0, 1, 2, 3])
+func interruptedSignInWithdrawsNewGrantOnce(step: Int) async throws {
+  let store = EnrollmentStore(rejectWrite: step)
+  let issuer = SignInIssuer(server: Server())
+  let fixture = try SignInFixture(store, issuer)
+  defer { fixture.close() }
+  let declined = try await fixture.approve()
+  if declined.port != nil { _ = await fixture.agent.perform(.stop) }
+  #expect(declined.project == nil && declined.issue == .keychain && declined.port == nil)
+  #expect(declined.unconfirmedSignIn == nil)
+  #expect(declined.canUnregister && !declined.revoked && store.remaining == 0)
+  #expect(await issuer.server.calls == 2)
+  #expect(await issuer.server.fields?["refresh_token"] != nil)
+}
+
+@Test func interruptedSignInDoesNotLoseTheCleanupPointer() async throws {
+  let store = EnrollmentStore(rejectWrite: 2, rejectRemoval: true)
+  let issuer = SignInIssuer(server: Server(), loseRevocation: true)
+  let fixture = try SignInFixture(store, issuer)
+  defer { fixture.close() }
+  let denied = try await fixture.approve()
+  #expect(denied.issue == .removalPending && !denied.canUnregister && !denied.revoked)
+  #expect(denied.unconfirmedSignIn == true)
+  #expect(await issuer.server.calls == 2)
+  let copy = EnrollmentStore(try #require(store.snapshots.last))
+  let reopened = AccessAgent(secrets: copy, home: fixture.home, environment: [:])
+  let status = await reopened.perform(.retrySession)
+  #expect(status.issue == .removalPending && !status.canUnregister && status.port == nil)
+  #expect(status.unconfirmedSignIn == true)
+  let cleared = await reopened.perform(.forget)
+  #expect(cleared.canUnregister && !cleared.revoked && copy.remaining == 0)
+  #expect(cleared.unconfirmedSignIn == true)
+  #expect(await issuer.server.calls == 2)
+}
+
+@Test(arguments: [false, true])
+func browserExchangeCannotReplaceNewerAccess(lost: Bool) async throws {
+  let store = EnrollmentStore()
+  let server = Server()
+  let data = try await Server(.badFamily).grant(2)
+  let newerGrant = try JSONDecoder().decode(Grant.self, from: data)
+  var binding = try Binding(newerGrant)
+  binding.enabled = false
+  let other = binding
+  let issuer = SignInIssuer(server: server, loseRevocation: lost) {
+    _ = try LocalIdentity(keyID: other.localID, scope: other.scope(), store: store, create: true)
+    try store.write(data, for: other.slot)
+    try other.save(to: store)
+  }
+  let fixture = try SignInFixture(store, issuer)
+  defer { fixture.close() }
+  let result = try await fixture.approve()
+  if result.port != nil { _ = await fixture.agent.perform(.stop) }
+  #expect(result.port == nil && result.project == nil && !result.canUnregister)
+  #expect((result.unconfirmedSignIn == true) == lost)
+  #expect(await server.calls == 2)
+  let withdrawn = try #require(await server.fields?["refresh_token"])
+  let submittedNewerGrant = withdrawn.hasPrefix(newerGrant.family)
+  #expect(!submittedNewerGrant)
+  #expect(store.remaining == 3)
+  let current = try JSONDecoder().decode(Binding.self, from: #require(store.read(Binding.index)))
+  let preserved = current == other && store.read(other.slot) == data
+  #expect(preserved)
+  let restored = await fixture.agent.perform(.retrySession)
+  #expect(restored.projectID == other.projectID && restored.port == nil && restored.issue == nil)
+  #expect((restored.unconfirmedSignIn == true) == lost)
+}
+
+@Test(arguments: [0, 3])
+func missingWithdrawalReceiptCannotBeClearedByLocalRemoval(step: Int) async throws {
+  let store = EnrollmentStore(rejectWrite: step)
+  let issuer = SignInIssuer(server: Server(), loseRevocation: true)
+  let fixture = try SignInFixture(store, issuer)
+  defer { fixture.close() }
+  let view = try await fixture.approve()
+  #expect(view.unconfirmedSignIn == true && !view.revoked && view.port == nil)
+  if step == 0 {
+    #expect(view.issue == .uncertain && view.canUnregister && store.remaining == 0)
+  } else {
+    #expect(view.issue == .removalPending && !view.canUnregister && store.remaining == 1)
+    let reopened = AccessAgent(secrets: store, home: fixture.home, environment: [:])
+    let status = await reopened.perform(.retrySession)
+    #expect(status.unconfirmedSignIn == true && status.issue == .removalPending)
+    let cleared = await reopened.perform(.forget)
+    #expect(cleared.unconfirmedSignIn == true && !cleared.revoked && cleared.canUnregister)
+    #expect(store.remaining == 0)
+  }
+  #expect(await issuer.server.calls == 2)
 }
