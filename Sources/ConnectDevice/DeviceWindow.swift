@@ -30,7 +30,10 @@ struct DeviceWindow: View {
                 )
                 .id("warning")
             }
-            if let delivery = model.inventoryDelivery, model.handoff?.deploymentBound != true {
+            if model.idleStage != nil, let handoff = model.handoff {
+              RuntimeControls(model: model).id(handoff.attempt)
+            } else if let delivery = model.inventoryDelivery, model.handoff?.deploymentBound != true
+            {
               inventoryDelivery(delivery)
             }
             if let handoff = model.handoff {
@@ -55,6 +58,9 @@ struct DeviceWindow: View {
           scroll.scrollTo("top", anchor: .top)
         }
         .onChange(of: model.handoff != nil) { _, _ in scroll.scrollTo("top", anchor: .top) }
+        .onChange(of: model.idleStage != nil) { _, queued in
+          if queued { scroll.scrollTo("top", anchor: .top) }
+        }
         .onChange(of: model.inventoryDelivery) { _, delivery in
           if delivery == .pending { scroll.scrollTo("top", anchor: .top) }
         }
@@ -111,18 +117,21 @@ struct DeviceWindow: View {
         HStack {
           Label(status, systemImage: model.handoff?.state == .offering ? "clock" : "pause.circle")
             .font(.headline)
+            .fixedSize(horizontal: false, vertical: true)
           Spacer(minLength: 4)
           Button("Stop", role: .destructive) { model.stop() }
             .keyboardShortcut(.cancelAction)
             .help(
-              "Close both links and stop this session. Existing work still needs reconciliation.")
+              "Cancel queued steps and stop this session. Verify unfinished work with your operator."
+            )
         }
         if model.handoff != nil && model.inventory == nil {
           HStack {
             Button("Pause", systemImage: "pause.fill") { model.pause() }
               .keyboardShortcut("p", modifiers: [.command, .shift])
+              .help("Cancel queued steps and refuse new work.")
             Button("Drain", systemImage: "hourglass") { model.drain() }
-              .help("Refuse new work and allow existing work to finish.")
+              .help("Cancel queued steps and refuse new work. Existing work may finish.")
           }
         }
       } else {
@@ -134,7 +143,9 @@ struct DeviceWindow: View {
   private var status: String {
     if model.inventory != nil { return "Paired · Inventory held locally" }
     switch model.handoff?.state {
-    case .paused: return "Paired · Paused"
+    case .paused:
+      if let stage = model.idleStage, stage != .offered { return stage.title }
+      return "Paired · Paused"
     case .waiting: return "Waiting for safe idle time"
     case .confirming: return "Waiting for worker confirmation"
     case .offering: return "Offering while idle"
@@ -153,7 +164,7 @@ struct DeviceWindow: View {
     }
     if !model.configured {
       Label(
-        "Preview only. An approved gateway and worker issuer are unavailable in this build.",
+        "Preview only. This build has no approved gateway, worker issuer or runtime review service.",
         systemImage: "info.circle")
     }
     if model.registered {
@@ -304,7 +315,7 @@ struct DeviceWindow: View {
     switch delivery {
     case .local:
       Label(
-        model.supportsRuntime
+        model.canQueueRuntime
           ? "Enrollment alone cannot start work. Review the inventory first."
           : "Enrollment and inventory only. This worker cannot run inference.",
         systemImage: "info.circle")
@@ -321,7 +332,9 @@ struct DeviceWindow: View {
         systemImage: "checkmark.circle")
     case .expired:
       Label(
-        "The last inventory expired. Send a new report when your operator is ready.",
+        model.idlePlan == nil
+          ? "The last inventory expired. Send a new report when your operator is ready."
+          : "The last inventory expired. Queued preparation requires a fresh report after idle checks.",
         systemImage: "clock")
     case .refused:
       deliveryWarning(
@@ -349,40 +362,39 @@ struct DeviceWindow: View {
           title: "Revision, runtime and policy", text: String(decoding: identity, as: UTF8.self))
       }
     }
-    if !handoff.deploymentBound {
-      if model.inventoryDelivery == nil {
-        Text("Waiting for operator review in Gateway → Providers & Models → Add inference device.")
+    if handoff.state == .draining {
+      Text("No new work. Check unfinished attempts with your operator before ending this session.")
+    } else if handoff.deploymentBound {
+      if handoff.state == .confirming {
+        Text("The worker is checking this offer. You can pause or stop while you wait.")
+      } else if handoff.state == .waiting || handoff.state == .offering {
+        Text(handoff.reason.guidance)
       } else {
-        Text(
-          "Your operator can review confirmed inventory in Gateway → Providers & Models → Add inference device."
-        )
+        if handoff.reason != .paused {
+          Label(handoff.reason.guidance, systemImage: "exclamationmark.triangle")
+        }
+        Text("No new work. Choose Stop and review any unfinished attempts with your operator.")
       }
+    } else if model.idleStage == nil {
+      Text(
+        "Your operator can review confirmed inventory in Gateway → Providers & Models → Add inference device."
+      )
       if handoff.state == .paused {
-        Text("Reports expire. Send an updated inventory when your operator is ready.")
-        Button("Send fresh inventory") { model.sendFreshInventory() }
-          .disabled(model.inventoryDelivery == .pending || model.busy)
-        if model.supportsRuntime && handoff.session.policy.allowWorkWhenIdle {
+        if model.idlePlan == nil {
+          Text("Reports expire. Send an updated inventory when your operator is ready.")
+          Button("Send fresh inventory") { model.sendFreshInventory() }
+            .disabled(model.inventoryDelivery == .pending || model.busy)
+        }
+        if !handoff.session.policy.allowWorkWhenIdle {
+          Text("This policy allows inventory only. Changing it requires fresh approval.")
+        } else if model.canQueueRuntime {
           RuntimeControls(model: model).id(handoff.attempt)
+        } else {
+          Text(
+            "Inventory only. Queuing work requires a separate runtime review integration from your site."
+          )
         }
       }
-    } else if handoff.state == .draining {
-      Text(
-        "Existing work can finish. Verify outstanding attempts with your operator before resuming.")
-    } else if !handoff.session.policy.allowWorkWhenIdle {
-      Text("This policy allows inventory only. A new approval is required to offer work.")
-    } else if handoff.state == .confirming {
-      Text("The worker is checking this offer. You can pause or stop while you wait.")
-    } else if handoff.state == .waiting || handoff.state == .offering {
-      Text(handoff.reason.guidance)
-    } else {
-      if handoff.reason != .paused {
-        Label(handoff.reason.guidance, systemImage: "exclamationmark.triangle")
-      }
-      Text(
-        "A fresh local check is required before every turn. An idle offer does not guarantee that work will start."
-      )
-      Button("Offer when idle") { model.resumeWhenIdle() }
-        .buttonStyle(.borderedProminent).controlSize(.large)
     }
   }
 

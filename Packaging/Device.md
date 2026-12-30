@@ -61,39 +61,70 @@ It cannot control or display the state of a separately running device app.
    A desired deployment in a response gives no permission to run it. This
    worker stays paused even after a successful review.
 
-## Optional runtime review
+## Queue one idle window
 
-These controls appear only with a separately approved runtime profile and
-an idle policy. Use synthetic data throughout.
+This experiment needs an idle policy, an independently reviewed site
+integration and a matching worker. The source build supplies none of the
+site approvals. The enrollment profile alone supports inventory only.
+Personal access works with the device app closed.
 
-1. After inventory confirmation, choose **Preview the runtime plan**. Check
-   the fingerprint, license terms, local files, destination, loopback port,
-   memory estimate and required storage. Compare them with the reviewed
-   deployment. The worker checks its own plan independently. The app cannot
-   supply an executable, download URL or alternate destination.
-2. If you agree to all five choices, **Install and start this copy** starts a
-   dedicated Ollama instance from verified local files. **Load this model
-   into memory** needs a separate decision. **Check runtime health** reads
-   measured usage. None of these operations permits a turn.
-3. Ask the operator to review the exact deployment. Send fresh inventory
-   after the review if the prior receipt expired. Check the returned identity
-   before choosing **Connect this deployment**. The worker stays paused.
-4. **Offer when idle** requests one manual resume after the next eligible
-   idle reading. Wait for confirmation. Permission, local conditions and
-   outstanding work are checked again on the worker. No report or response
-   grants exclusive custody of an engine.
+1. After **Gateway confirmed inventory**, choose **Review local plan**.
+   This reads the site proposal locally. Check the gateway, owner, session
+   expiry, plan fingerprint, license terms, local files, destination,
+   loopback port, storage and memory estimate. Expand **Sources and
+   verification** to compare the recipe, revision and inventory hashes
+   with your operator. The worker verifies the local files later. No
+   download or change to an existing Ollama service is requested.
+2. Review each of the seven choices under **Prepare once**. They cover
+   installation, licenses, loopback access, storage, launch, a single
+   model load with a health check and one fresh paused inventory sent
+   to the gateway. Other local programs may reach the listener. Installed
+   files can remain after you stop. A changed plan needs a new review.
+3. For preparation alone, leave both optional choices off and select
+   **Queue preparation**. A successful check ends at **Prepared · Paused**.
+   You cannot offer work later in that session. Choose **Stop** before
+   returning to this Mac and ask your operator about the installed files.
+4. To request an offer instead, first arrange an independent review on
+   another device using your site's trusted channel. Select both optional
+   choices, then **Queue preparation and offer**. One choice permits a
+   second paused inventory and two outbound links for a matching deployment.
+   The other requests one manual offer while idle. If that separate
+   review channel is unavailable, use preparation alone.
+5. Keep the app open and leave this Mac alone. It must remain awake,
+   plugged in, within the approved hours and idle for ten minutes.
+   Check the session expiry before queuing. The session lasts at most
+   15 minutes from issuance and can end earlier. The queue cannot extend
+   the deadline or move to another session. A failed check, loss of
+   authority or expired session can prevent preparation.
+6. If you requested an offer, you and the operator have at most 30 seconds
+   after the health check to confirm the exact running deployment, including
+   its runtime boot and evidence, through the separate trusted channel.
+   Do not interact with this Mac to approve it. The worker stays paused
+   while the gateway confirms the additional fresh inventory and the
+   deployment is checked. Missing or mismatched approval blocks the offer.
+   Check the status at the top of the window. An offer request alone
+   cannot authorize a turn.
+
+The worker checks local conditions and outstanding work again before
+serving. A model can leave memory. The app will not reload it automatically,
+resume after restart or queue another idle window. If the worker loses
+authority or an attempt is uncertain, stop and review the outcome with
+your operator.
 
 ## Pause, withdraw and recover
 
-- **Pause** (Shift–Command–P) closes new admissions. **Drain** refuses new
-  work while existing work may finish. During a pending publication, either
-  control closes the session and cancels the upload. If inventory may have
+- **Pause** (Shift–Command–P), **Drain** and **Stop** cancel any queued
+  preparation or offer. Pause closes new admissions. Drain refuses new
+  work while existing work may finish. During a pending publication, all
+  three close the session and cancel the upload. If inventory may have
   arrived, check with your operator before requesting another session.
   The app never resends an uncertain report. If the report was refused,
   check gateway access and your enrollment before reconnecting.
 - During installation, loading or binding, **Pause**, **Drain** and **Stop**
   withdraw the session. Inspect the installation and process state before
-  continuing. Loss of a reply leaves the outcome unknown.
+  continuing. Loss of a reply leaves the outcome unknown. Do not repeat
+  an installation over existing files. Recovery and removal require
+  separate operator checks and approval outside the device app.
 - **Stop** (Escape), closing the window or quitting withdraws this session.
   Stop cannot prove a running attempt ended. Check uncertain attempts with
   the operator by attempt ID. Preserve the worker journal and outstanding
@@ -145,8 +176,14 @@ The app sends inventory directly to the approved gateway over HTTPS.
 
 Runtime builds additionally provide an independently reviewed local
 `RuntimeReview` and a matching worker decision source. Both must keep
-authorizing the same session, policy and plan. The app checks the worker
-every two seconds. Six seconds without current status closes authority.
+authorizing the same session, policy and plan. Queuing requires site
+support for independent idle checks and exact approvals after launch.
+A plan display, local checkbox or gateway response alone cannot supply
+that approval. Fresh inventory reports have their own timestamps and
+sequence numbers. The original plan stays bound to its reviewed inventory.
+
+The app checks the worker every two seconds. Six seconds without current
+status closes authority.
 A bounded operation before binding has its own deadline on the same pipe.
 Publication stays closed until a fresh status check succeeds. A closed
 connection or expired session always ends local authority. Local status
