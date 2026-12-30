@@ -29,8 +29,28 @@ It cannot control or display the state of a separately running device app.
    for at least ten minutes and free of personal work, pressure and thermal
    warnings. Missing required readings close admission. The app allows sleep.
 4. Choose **Preview on this Mac** and inspect the exact local disclosure.
-   It stays on this Mac. Available memory changes. Unknown runtime versions,
-   resident models and engine ownership require separate checks.
+   It stays on this Mac. Available memory changes. This preview makes no
+   request to a runtime.
+
+### Optional local Ollama check
+
+Before pairing or loading a saved registration, choose **Inspect local
+Ollama** only if you want to query the service at `127.0.0.1:11434`. This
+separate action sends up to three HTTP GET requests to `/api/version`,
+`/api/tags` and `/api/ps`. It does not start a service, load a model,
+run inference, change settings or download files. Skip it freely.
+
+The service reports its version and separate lists of stored and resident
+models. The panel shows counts and the range of individual reported sizes
+in bytes. These lists can overlap. The check cannot verify the installation,
+ownership, actual disk or memory use, or availability for work. An incomplete
+or unsupported response leaves the result unknown.
+
+The reading expires 15 seconds after the check starts. **Cancel check**
+stops a pending check. **Clear results** dismisses a reading. Leaving the
+app or starting pairing also clears it. The app never refreshes this check
+automatically. These details stay out of pairing, published inventory and
+work decisions.
 
 ## Pair with an approved test installation
 

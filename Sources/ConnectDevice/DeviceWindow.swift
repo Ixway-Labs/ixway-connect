@@ -9,6 +9,7 @@ typealias ViewState<Value> = SwiftUI.State<Value>
 struct DeviceWindow: View {
   let model: DeviceController
   @ViewState private var budget = DeviceBudget()
+  @ViewState private var runtimeInspection = LocalRuntimeInspection()
   @ViewState private var confirmRemoval = false
   @ViewState private var removalReviewed = false
   @ViewState private var loaded = false
@@ -171,6 +172,7 @@ struct DeviceWindow: View {
       registration
     } else if model.configured {
       Button("Load saved registration") {
+        runtimeInspection.clear()
         Task {
           await model.restore()
           loaded = model.problem == nil
@@ -191,27 +193,31 @@ struct DeviceWindow: View {
     }.controlSize(.large).disabled(model.busy)
     if let preview = model.preview {
       CapacityReview(preview: preview)
-      if model.configured && model.problem == nil {
-        Text("Pairing disclosure").font(.headline)
-        Text(
-          "The gateway receives the installation, device and boot IDs, enrollment public key, worker key or certificate fingerprint, requested permissions and proposed limits. For online issuance, the worker also proves its public key to the gateway. The issuer receives that key and a temporary name."
-        )
-        Text(
-          "The proposal includes Apple silicon, one shared slot, memory reserve, engine memory and the storage ceiling. Publishing inventory adds your schedule. The minimum free disk rule stays local."
-        )
-        Toggle("I agree to send this pairing request.", isOn: $consent)
-        Text(
-          "Pairing permits inventory submission and reading approved state only. A project needs a separate operator grant."
-        )
-        .foregroundStyle(.secondary)
-        Button(model.renewing ? "Request a new session" : "Request pairing code") {
-          let chosen = consent
-          Task { await model.prepare(budget, consent: chosen) }
-        }
-        .buttonStyle(.borderedProminent).controlSize(.large)
-        .disabled(!consent || !model.canPrepare(budget))
-        Text("Refresh a preview older than 30 seconds.").font(.caption).foregroundStyle(.secondary)
+    }
+    if !model.registered && !model.busy {
+      LocalRuntimePanel(inspection: runtimeInspection)
+    }
+    if model.preview != nil, model.configured, model.problem == nil {
+      Text("Pairing disclosure").font(.headline)
+      Text(
+        "The gateway receives the installation, device and boot IDs, enrollment public key, worker key or certificate fingerprint, requested permissions and proposed limits. For online issuance, the worker also proves its public key to the gateway. The issuer receives that key and a temporary name."
+      )
+      Text(
+        "The proposal includes Apple silicon, one shared slot, memory reserve, engine memory and the storage ceiling. Publishing inventory adds your schedule. The minimum free disk rule stays local."
+      )
+      Toggle("I agree to send this pairing request.", isOn: $consent)
+      Text(
+        "Pairing permits inventory submission and reading approved state only. A project needs a separate operator grant."
+      )
+      .foregroundStyle(.secondary)
+      Button(model.renewing ? "Request a new session" : "Request pairing code") {
+        runtimeInspection.clear()
+        let chosen = consent
+        Task { await model.prepare(budget, consent: chosen) }
       }
+      .buttonStyle(.borderedProminent).controlSize(.large)
+      .disabled(!consent || !model.canPrepare(budget))
+      Text("Refresh a preview older than 30 seconds.").font(.caption).foregroundStyle(.secondary)
     }
   }
 
